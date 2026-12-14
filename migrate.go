@@ -29,6 +29,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS relevo_outbox_dedup
   ON relevo_outbox (topic, dedup_key) WHERE dedup_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS relevo_outbox_due
   ON relevo_outbox (next_attempt_at) WHERE status = 'PENDING';
+
+CREATE TABLE IF NOT EXISTS relevo_processed (
+  consumer     text        NOT NULL,
+  event_id     text        NOT NULL,
+  processed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (consumer, event_id)
+);
+CREATE INDEX IF NOT EXISTS relevo_processed_at ON relevo_processed (processed_at);
 `
 
 // advisoryKey serialises concurrent Migrate calls (CREATE ... IF NOT EXISTS can race).
