@@ -1,4 +1,10 @@
 // Package natsdeliver delivers relevo events to NATS JetStream.
+//
+// Duplicate window: redelivery safety rests on the stream dropping a repeated Nats-Msg-Id. The
+// stream's Duplicates window (2 minutes by default in NATS) must be longer than the longest time
+// the relay can take to redeliver an event: its lease plus its retry backoff. A shorter window
+// lets a redelivered event be stored twice while the outbox shows a single SENT row; make the
+// receiver idempotent too (relevo.ProcessOnce) if the window cannot be guaranteed.
 package natsdeliver
 
 import (
@@ -20,7 +26,15 @@ type Option func(*Deliverer)
 func WithSubject(f func(topic string) string) Option { return func(d *Deliverer) { d.subject = f } }
 
 // WithPublishTimeout bounds one publish (connect, send and wait for the stream's ack). Default 5s.
-func WithPublishTimeout(t time.Duration) Option { return func(d *Deliverer) { d.timeout = t } }
+// A non-positive value is ignored: it would expire every publish at once, which reads as "broker
+// unavailable" and would stall delivery without ever spending an attempt.
+func WithPublishTimeout(t time.Duration) Option {
+	return func(d *Deliverer) {
+		if t > 0 {
+			d.timeout = t
+		}
+	}
+}
 
 // Deliverer publishes each event to JetStream with the event id as Nats-Msg-Id, so the stream
 // drops a redelivered duplicate inside its duplicate window.
@@ -58,6 +72,11 @@ func (d *Deliverer) Deliver(ctx context.Context, dl relevo.Delivery) error {
 	if err == nil {
 		return nil // a duplicate inside the stream's window is acknowledged too: that is success
 	}
+	return classify(err)
+}
+
+// classify wraps a publish error with the relay sentinel that selects its retry policy.
+func classify(err error) error {
 	switch {
 	case errors.Is(err, nats.ErrMaxPayload), errors.Is(err, nats.ErrBadSubject):
 		return fmt.Errorf("natsdeliver: %w: %w", relevo.ErrPermanent, err)
@@ -70,6 +89,7 @@ func (d *Deliverer) Deliver(ctx context.Context, dl relevo.Delivery) error {
 func isUnreachable(err error) bool {
 	for _, target := range []error{
 		nats.ErrConnectionClosed, nats.ErrConnectionDraining, nats.ErrDisconnected,
+		nats.ErrConnectionReconnecting,
 		nats.ErrNoServers, nats.ErrTimeout, nats.ErrReconnectBufExceeded,
 		context.DeadlineExceeded,
 	} {
