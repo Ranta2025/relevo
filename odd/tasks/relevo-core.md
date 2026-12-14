@@ -28,7 +28,7 @@ Feature: a reusable Go library that publishes and consumes events without losing
 | --- | --- | --- | --- | --- |
 | T1 | S1 | Read the original project's outbox, invariants migration and concurrency audit; write `docs/design.md` (problem, non-goals, data model, claim protocol) | inline | `adefc04` |
 | T2 | S2 | Outbox table + `Publish(tx, event)` + SQL migration, with integration tests (Testcontainers) | inline | `863ce0a` |
-| T3 | S3,S4 | `Poll` strategy: claim, deliver via adapter, retry with backoff, dead-letter | inline | `7e1b550` |
+| T3 | S3,S4 | `Poll` strategy: claim, deliver via adapter, retry with backoff, dead-letter | inline | `7e1b550`, `15cfe5b` (review fix) |
 | T4 | S4 | Idempotent consumer + failure tests (relay crash, duplicate, adapter down) | inline | `74722ee` |
 | T5 | S3 | `PollWorkers`: `SKIP LOCKED`, N workers, no double claim (concurrency test) | inline | |
 | T6 | S3 | `ListenNotify` wake-up on top of the claim loop | inline | |
@@ -49,3 +49,8 @@ Risk notes: T3-T5 touch concurrency (claim races) and T2 touches stored data; ea
 - **L5** (user): «me interesa aprender bien eso, que volumen en la vida real me dice cambia y pon esta otra» → S5, S6, S9. «dale empezemos con el plan».
 - **L6** (agent, design finding while doing T1): NATS is a delivery destination, not a way to read the outbox; the relay always reads Postgres. S3 and T7 rewritten (two axes: claim strategy x deliverer). S4 wording: dead events are `status = DEAD` plus a view, one table instead of two. No user requirement changed.
 - **L7** (agent, T4 decision, resolves design §9 first question): receiver-side dedup ships as a small helper, `relevo_processed(consumer, event_id)`, written in the receiver's own transaction: `ProcessOnce(ctx, tx, consumer, deliveryID) (first bool, err)`. The effect and the mark commit or roll back together, so at-least-once delivery becomes one effect. Includes `PurgeProcessed(ctx, pool, olderThan)` because the table grows. Ordering question (§9 second) stays open until T5.
+- **L8** (evidence, native review of T3 `7e1b550`, lineage `review-e5841ba1f71ccbec`, tier high, lenses risk/resilience/reliability): 2 CRITICAL findings corroborated and fixed in `15cfe5b` (Stop closed the channel outside the mutex; loop could start a run after Stop because select picks a ready ticker at random). RED observed for the second (relay claimed work after Stop, iteration 5 of 12); the first race is narrow and its test does not fail every run. Review approved by the targeted validator and acknowledged (authority burned). First attempt over all of T2-T4 (1,702 lines, 82 KB prompt) timed out at ~16 min with no verdict; split into slices as the user chose. T2+T4 slice still to review (R1b).
+- **L9** (advisory findings from that review, non-blocking, follow-ups, not corrections):
+  - R3-004 / R4-dead: an event delivered but whose SENT write failed on its LAST attempt is later marked DEAD `max_attempts_exceeded` without redelivery. Same behaviour as the original project, but `docs/design.md` §6 rule 3 says "never DEAD". Fix the wording (or the behaviour) before T9.
+  - R4-refund: `markUnavailable` decrements `attempts`, so the fencing token is not monotonic; a late write from an older claim could match a reused value. Matters once T5 runs several workers: revisit before or during T5.
+  - R3-002: lease validation ignores outcome-write and confirmation time (refuter marked the CRITICAL version refuted; keep as hardening).
