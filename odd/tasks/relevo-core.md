@@ -30,7 +30,7 @@ Feature: a reusable Go library that publishes and consumes events without losing
 | T2 | S2 | Outbox table + `Publish(tx, event)` + SQL migration, with integration tests (Testcontainers) | inline | `863ce0a` |
 | T3 | S3,S4 | `Poll` strategy: claim, deliver via adapter, retry with backoff, dead-letter | inline | `7e1b550`, `15cfe5b` (review fix) |
 | T4 | S4 | Idempotent consumer + failure tests (relay crash, duplicate, adapter down) | inline | `74722ee` |
-| T5 | S3 | `PollWorkers`: `SKIP LOCKED`, N workers, no double claim (concurrency test) | inline | |
+| T5 | S3 | `PollWorkers`: `SKIP LOCKED`, N workers, no double claim (concurrency test) | inline | `e32fc9a` |
 | T6 | S3 | `ListenNotify` wake-up on top of the claim loop | inline | |
 | T7 | S3 | `NATS` JetStream `Deliverer` (dedup via `Nats-Msg-Id`) | inline | |
 | T8 | S5 | Benchmark harness: load ramp, throughput and latency per strategy; `docs/results.md` | inline | |
@@ -54,3 +54,4 @@ Risk notes: T3-T5 touch concurrency (claim races) and T2 touches stored data; ea
   - R3-004 / R4-dead: an event delivered but whose SENT write failed on its LAST attempt is later marked DEAD `max_attempts_exceeded` without redelivery. Same behaviour as the original project, but `docs/design.md` §6 rule 3 says "never DEAD". Fix the wording (or the behaviour) before T9.
   - R4-refund: `markUnavailable` decrements `attempts`, so the fencing token is not monotonic; a late write from an older claim could match a reused value. Matters once T5 runs several workers: revisit before or during T5.
   - R3-002: lease validation ignores outcome-write and confirmation time (refuter marked the CRITICAL version refuted; keep as hardening).
+- **L10** (agent, T5): L9 follow-up R4-refund resolved in T5. The fencing token is now `claims` (monotonic, bumped by every claim, never refunded); `attempts` stays the retry budget. Reproduced first: a late write of claim #1 was applied after claim #2 refunded its attempt. Requeue must bump `claims` (test helper does). Ordering across workers is NOT guaranteed (state in README, T9).
