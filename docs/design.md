@@ -46,7 +46,8 @@ CREATE TABLE relevo_outbox (
   payload         jsonb       NOT NULL,
   status          text        NOT NULL DEFAULT 'PENDING'
                   CHECK (status IN ('PENDING', 'SENT', 'DEAD')),
-  attempts        integer     NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  attempts        integer     NOT NULL DEFAULT 0 CHECK (attempts >= 0),  -- retry budget; ErrUnavailable refunds it
+  claims          integer     NOT NULL DEFAULT 0 CHECK (claims >= 0),    -- fencing token: only goes up
   next_attempt_at timestamptz NOT NULL DEFAULT now(),   -- retry time AND claim lease
   last_error      text,
   sent_at         timestamptz,
@@ -72,6 +73,7 @@ Decisions inherited from the original project:
 ```sql
 UPDATE relevo_outbox AS m
    SET attempts = m.attempts + 1,
+       claims = m.claims + 1,
        next_attempt_at = now() + make_interval(secs => $lease),
        updated_at = now()
  WHERE m.id IN (
@@ -80,12 +82,12 @@ UPDATE relevo_outbox AS m
     ORDER BY next_attempt_at
     LIMIT $batch
     FOR UPDATE SKIP LOCKED)
-RETURNING m.id, m.topic, m.payload, m.attempts;
+RETURNING m.id, m.topic, m.payload, m.attempts, m.claims;
 ```
 
 - Claim and `attempts + 1` are **one statement**: two workers cannot take the same row, and the attempt is counted before the work starts.
 - `SKIP LOCKED` lets N workers share the table without waiting on each other.
-- The returned `attempts` is the **fencing token** for this claim.
+- The returned `claims` is the **fencing token** for this claim. It is a separate monotonic counter because `attempts` can be refunded (`ErrUnavailable`): a token that can go back would let a late write of an older claim match again (found by the T3 review, fixed in T5).
 
 ### State machine
 
@@ -102,11 +104,11 @@ RETURNING m.id, m.topic, m.payload, m.attempts;
 
 Each rule is a bug the original project had and fixed; Relevo starts with them as requirements.
 
-1. **Fenced outcome writes** (audit 4, S1). Every write after delivery carries `WHERE id = $1 AND status = 'PENDING' AND attempts = $claimed`. If the row changed while the delivery was in the air (requeued, cancelled, re-claimed), the outcome is discarded and logged, never applied. Without this, a late failure from an old attempt overwrites a newer success.
+1. **Fenced outcome writes** (audit 4, S1). Every write after delivery carries `WHERE id = $1 AND status = 'PENDING' AND claims = $claimed`. If the row changed while the delivery was in the air (requeued, cancelled, re-claimed), the outcome is discarded and logged, never applied. Without this, a late failure from an old attempt overwrites a newer success.
 2. **A hard attempt cap checked before delivering.** If a claim returns `attempts > max`, the row goes to `DEAD` without calling the deliverer. This stops a persistent DB failure from re-sending the same event forever.
-3. **Delivered but not recorded is not a failure.** If the deliverer succeeds and the confirmation write fails, retry only the write (short delays), never the delivery. If it still fails, leave the row to its lease: it will be redelivered (at-least-once). It is never marked `DEAD` for that.
+3. **Delivered but not recorded is not a failure.** If the deliverer succeeds and the confirmation write fails, retry only the write (short delays), never the delivery. If it still fails, leave the row to its lease: it will be redelivered (at-least-once) and the receiver dedups by `Delivery.ID` (`ProcessOnce`). It is not marked `DEAD` for that **unless every attempt is already spent**: if this happened on the last attempt, the next claim finds `attempts > max` and closes the row as `DEAD` with `last_error = max_attempts_exceeded` without delivering again (rule 2). That state means "delivered, confirmation lost" as often as "never delivered": an operator must check the receiver before requeueing.
 4. **"Unavailable" does not spend an attempt.** A deliverer that is not connected returns `ErrUnavailable`; the attempt is refunded and a short fixed wait applies, so an outage does not burn the retry budget.
-5. **Bounded in-flight work vs the lease** (audit 4, S3). The original project claimed 25 rows into a single slow sender and the lease expired on rows still waiting, so they were claimed again and sent twice. Relevo claims at most as many rows as there are free delivery slots, and the per-delivery timeout is shorter than the lease, so a claimed row never waits longer than one delivery.
+5. **Bounded in-flight work vs the lease** (audit 4, S3). The original project claimed 25 rows into a single slow sender and the lease expired on rows still waiting, so they were claimed again and sent twice. Each worker claims a batch and works through it one event at a time, and `NewRelay` refuses a configuration where `batch x per-event budget` exceeds the lease. The per-event budget is the delivery timeout plus every try of the outcome write (5 s each) and the waits between tries, so a claimed row never waits longer than its lease.
 6. **Graceful shutdown** (audit 4, S4). `Stop(ctx)` stops claiming, waits for in-flight deliveries up to a deadline, and only then lets the host close the pool.
 7. **Backoff** `min(max, base * 2^(attempts-1))`, the original project defaults base 30 s, cap 30 min, 8 attempts, so roughly an hour of provider outage does not kill events.
 8. **Secrets never reach logs or `last_error`.** The original project redacts phone numbers; Relevo takes a `Redactor` hook applied once, and all copies (row, log) use the redacted text.
@@ -148,5 +150,5 @@ defer relay.Stop(shutdownCtx)
 
 ## 9. Open questions
 
-- Consumer-side dedup for a non-NATS receiver: provide a small `relevo_processed` helper table, or leave it to the receiver? Decide in T4.
-- Ordering: per-topic ordering is not guaranteed under `PollWorkers`. State it as a non-guarantee, or add an optional ordering key? Decide with T5 measurements.
+- Consumer-side dedup: decided in T4. `ProcessOnce(tx, consumer, deliveryID)` writes a mark in the receiver's own transaction; `PurgeProcessed` trims old marks (keep the age above the longest redelivery window).
+- Ordering: decided in T5. Ordering across events is **not guaranteed** under `PollWorkers` (and not strictly under `Poll` either, since a retried event goes behind newer ones). Documented as a non-guarantee; an ordering key is out of scope.
