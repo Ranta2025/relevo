@@ -149,9 +149,9 @@ func NewRelay(pool *pgxpool.Pool, d Deliverer, opts ...Option) (*Relay, error) {
 		return nil, errors.New("relevo: poll interval must be positive")
 	case r.strategy.workers < 1:
 		return nil, errors.New("relevo: workers must be at least 1")
-	case time.Duration(r.batchSize)*r.deliverTimeout > r.lease:
-		return nil, fmt.Errorf("relevo: lease %s is shorter than batch %d x delivery timeout %s: events would be claimed again while still queued",
-			r.lease, r.batchSize, r.deliverTimeout)
+	case time.Duration(r.batchSize)*r.perEventBudget() > r.lease:
+		return nil, fmt.Errorf("relevo: lease %s is shorter than batch %d x per-event budget %s (delivery timeout %s plus outcome writes): events would be claimed again while still queued",
+			r.lease, r.batchSize, r.perEventBudget(), r.deliverTimeout)
 	}
 	return r, nil
 }
@@ -258,8 +258,21 @@ func (r *Relay) deliver(ctx context.Context, c claimed) (err error) {
 	return r.deliverer.Deliver(dctx, Delivery{ID: c.id, Topic: c.topic, Payload: c.payload, Attempt: c.attempts})
 }
 
+// writeTimeout bounds each outcome write. The lease budget counts it (see NewRelay).
+const writeTimeout = 5 * time.Second
+
 func (r *Relay) writeCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), 10*time.Second)
+	return context.WithTimeout(context.Background(), writeTimeout)
+}
+
+// perEventBudget is the longest one claimed event can hold its worker: the delivery, every try of
+// the confirmation write and the waits between tries.
+func (r *Relay) perEventBudget() time.Duration {
+	b := r.deliverTimeout + time.Duration(len(r.confirmDelays)+1)*writeTimeout
+	for _, d := range r.confirmDelays {
+		b += d
+	}
+	return b
 }
 
 // fenced runs an outcome write that only applies if the row is still the claimed one. A false

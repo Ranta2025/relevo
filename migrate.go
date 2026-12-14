@@ -3,6 +3,7 @@ package relevo
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -35,17 +36,26 @@ CREATE INDEX IF NOT EXISTS relevo_outbox_due
 CREATE TABLE IF NOT EXISTS relevo_processed (
   consumer     text        NOT NULL,
   event_id     text        NOT NULL,
-  processed_at timestamptz NOT NULL DEFAULT now(),
+  processed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (consumer, event_id)
 );
+ALTER TABLE relevo_processed ALTER COLUMN processed_at SET DEFAULT clock_timestamp();
 CREATE INDEX IF NOT EXISTS relevo_processed_at ON relevo_processed (processed_at);
 `
 
 // advisoryKey serialises concurrent Migrate calls (CREATE ... IF NOT EXISTS can race).
 const advisoryKey int64 = 7261_0001
 
+// migrateLockWait bounds the wait for the migration lock when the caller gave no deadline.
+var migrateLockWait = 30 * time.Second
+
 // Migrate creates the outbox table if it does not exist. Safe to call on every start.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, migrateLockWait)
+		defer cancel()
+	}
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("relevo: migrate: %w", err)
@@ -55,7 +65,12 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, advisoryKey); err != nil {
 		return fmt.Errorf("relevo: migrate lock: %w", err)
 	}
-	defer func() { _, _ = conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, advisoryKey) }()
+	defer func() {
+		// Own short deadline: the caller's may already be spent, and an unbounded unlock could hang.
+		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(uctx, `SELECT pg_advisory_unlock($1)`, advisoryKey)
+	}()
 
 	if _, err := conn.Exec(ctx, schema); err != nil {
 		return fmt.Errorf("relevo: migrate: %w", err)
