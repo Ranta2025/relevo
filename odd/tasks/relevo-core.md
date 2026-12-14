@@ -1,0 +1,50 @@
+# Relevo — reliable event delivery for Go
+
+Feature: a reusable Go library that publishes and consumes events without losing or duplicating them, extracted from the outbox that the original project already runs. Delivery strategy is explicit and measured, not guessed. Phase 1 (this document): library, strategies, failure tests, measurements. Out of scope: RabbitMQ and Kafka adapters, automatic strategy switching.
+
+## Specs
+
+- **S1** Extracted from the original project. The user's words: «hacer lo que ya hice en [proyecto privado] en una libreria para no tener que repetir el codigo». The design starts from what the original project already solved, rewritten in Go and generic: no WhatsApp, any destination behind an adapter.
+
+- **S2** Transactional publish. An event is stored in the same Postgres transaction as the business change. If the app dies after commit, the event is still delivered; if the transaction rolls back, no event exists. *(Derived from the outbox pattern, Log L3.)*
+
+- **S3** Pluggable strategies, chosen explicitly. The user's words: «la libreria puede tener dependiendo la cantidad de flujo puede usar una via o otra mas robusta y optimizada». Same `Publish()` code, one line of configuration selects how the relay claims work: `Poll` (the original project behaviour), `PollWorkers` (several workers, `FOR UPDATE SKIP LOCKED`), `ListenNotify` (low latency without waiting for a poll tick). Where events go is a second, independent choice, a `Deliverer`: in-process handler, HTTP, or NATS JetStream (see `docs/design.md` §3). Strategy never switches by itself at runtime, because a live switch can duplicate or lose events. *(Log L3, L4.)*
+
+- **S4** Reliability under failure. Failed delivery retries with exponential backoff up to a maximum, then becomes a dead event (`status = DEAD`, listed by a `relevo_dead_letters` view); the consumer ignores a duplicate (idempotency key); two workers never claim the same event. Each guarantee is asserted by a failure test (broker down, consumer crash, relay crash mid-batch, duplicate delivery) that checks nothing is lost, nothing is processed twice, and rejected input leaves stored data unchanged.
+
+- **S5** Measured numbers. The user's words: «que volumen en la vida real me dice cambia y pon esta otra, para saber que metodo usar dependiendo el flujo de datos». A benchmark harness ramps load (50, 500, 5,000, 20,000 events/s) per strategy and records throughput, p50/p99 latency and the point where each one degrades. Results in `docs/results.md`, each with the command that produced it and the hardware. External figures (blogs) are context only, never the published numbers.
+
+- **S6** Decision guide. `README.md` and `docs/decisions.md` explain when to use each strategy, driven by S5 plus the non-volume factors (transactional enqueue, fan-out to several consumers, replay, operational cost, bursts).
+
+- **S7** Non-goals, stated in the README: not a broker, not a replacement for Kafka/RabbitMQ, no automatic strategy switching, no business logic, no WhatsApp.
+
+- **S8** Failure demo. `go run ./cmd/relevo-demo` cuts the broker and kills a consumer mid-batch, then prints what the library decided. Its output is recorded in the README, as `cauce` does.
+
+- **S9** Understood, not just generated. The user's words: «me gusta aprender lo que hago para guiar bien a la ia». Each strategy and each failure case gets a short note in `docs/decisions.md` saying what problem it solves and what breaks without it.
+
+## Tasks
+
+| ID | Spec | What | Route | Commit |
+| --- | --- | --- | --- | --- |
+| T1 | S1 | Read the original project's outbox, invariants migration and concurrency audit; write `docs/design.md` (problem, non-goals, data model, claim protocol) | inline | DONE_T1 |
+| T2 | S2 | Outbox table + `Publish(tx, event)` + SQL migration, with integration tests (Testcontainers) | inline | |
+| T3 | S3,S4 | `Poll` strategy: claim, deliver via adapter, retry with backoff, dead-letter | inline | |
+| T4 | S4 | Idempotent consumer + failure tests (relay crash, duplicate, adapter down) | inline | |
+| T5 | S3 | `PollWorkers`: `SKIP LOCKED`, N workers, no double claim (concurrency test) | inline | |
+| T6 | S3 | `ListenNotify` wake-up on top of the claim loop | inline | |
+| T7 | S3 | `NATS` JetStream `Deliverer` (dedup via `Nats-Msg-Id`) | inline | |
+| T8 | S5 | Benchmark harness: load ramp, throughput and latency per strategy; `docs/results.md` | inline | |
+| T9 | S6,S9 | `docs/decisions.md` and README decision guide from T8 numbers | inline | |
+| T10 | S8 | `cmd/relevo-demo` failure demo; record output in README | inline | |
+| T11 | S7 | CI (GitHub Actions), README polish, non-goals | inline | |
+
+Risk notes: T3-T5 touch concurrency (claim races) and T2 touches stored data; each gets its own commit so a native review can take it alone.
+
+## Log
+
+- **L1** (user, original idea): «muchos de los proyectos que hacemos llevan lo mismo , login , roles, hash de claves, jwt, y consulta a bases de datos [...] se me ocurre un proyecto para el portafolio, hacer un motor, un sdk parecido a supabase, que nos ayude a automatizar esas funciones que son tan repetitivas y hacerlo en un lenguaje rapido como go»
+- **L2** (user): «soy junior [...] me gusta aprender lo que hago para guiar bien a la ia ayer termine un proyecto en [proyecto privado] que maneja envios de mensajes y ya se como funciona esa concurrencia [...] ya porque la ia escribe el codigo es saber armar la solucion dependiendo el problema, y darle la mejor solucion»
+- **L3** (user): «si el hacer lo que ya hice en [proyecto privado] en una libreria para no tener que repetir el codigo eso es lo que propones ??» — direction agreed: auth engine dropped, event-delivery library chosen (evidence: auth already built in several projects; `cauce` non-goals; gap is messaging).
+- **L4** (user): «en [proyecto privado] como son pocos mensajes [...] un worker que se ejecuta cada cinco segundos [...] la libreria puede tener dependiendo la cantidad de flujo [...] menos de 50, el que tengo, menos de 500 varios worker que trabajan juntos, 5000 que usa rebbit o kafka, puede ser algo asi ??» — adjusted: strategies are explicit, thresholds come from measurement (S5), 5,000 events/s does not justify a broker on its own.
+- **L5** (user): «me interesa aprender bien eso, que volumen en la vida real me dice cambia y pon esta otra» → S5, S6, S9. «dale empezemos con el plan».
+- **L6** (agent, design finding while doing T1): NATS is a delivery destination, not a way to read the outbox; the relay always reads Postgres. S3 and T7 rewritten (two axes: claim strategy x deliverer). S4 wording: dead events are `status = DEAD` plus a view, one table instead of two. No user requirement changed.
