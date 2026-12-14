@@ -1,0 +1,380 @@
+package relevo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Delivery is what a Deliverer receives. ID is stable across retries: use it as the receiver's
+// idempotency key.
+type Delivery struct {
+	ID      string
+	Topic   string
+	Payload []byte
+	Attempt int
+}
+
+// Deliverer sends one event to its destination. Wrap ErrUnavailable or ErrPermanent to steer the
+// retry policy; any other error is treated as transient.
+type Deliverer interface {
+	Deliver(ctx context.Context, d Delivery) error
+}
+
+var (
+	// ErrUnavailable: the destination cannot be reached right now. The attempt is refunded, so an
+	// outage does not burn the retry budget.
+	ErrUnavailable = errors.New("relevo: destination unavailable")
+	// ErrPermanent: retrying cannot help. The event goes straight to DEAD.
+	ErrPermanent = errors.New("relevo: permanent delivery failure")
+)
+
+// maxAttemptsExceeded is the last_error of an event whose attempts were spent without the result
+// ever being recorded (the original project audit rule: never deliver it again).
+const maxAttemptsExceeded = "max_attempts_exceeded"
+
+// Strategy decides how the relay finds work.
+type Strategy struct{ interval time.Duration }
+
+// Poll claims due events every interval (the behaviour the original project runs today).
+func Poll(interval time.Duration) Strategy { return Strategy{interval: interval} }
+
+// Option configures a Relay.
+type Option func(*Relay)
+
+// WithStrategy selects how the relay finds work. Default: Poll(5s).
+func WithStrategy(s Strategy) Option { return func(r *Relay) { r.strategy = s } }
+
+// WithRetry sets the backoff base, its cap and the attempts before DEAD.
+// Defaults (the original project): 30s, 30m, 8.
+func WithRetry(base, max time.Duration, attempts int) Option {
+	return func(r *Relay) { r.retryBase, r.retryMax, r.maxAttempts = base, max, attempts }
+}
+
+// WithUnavailableWait sets the fixed wait after ErrUnavailable. Default 30s.
+func WithUnavailableWait(d time.Duration) Option { return func(r *Relay) { r.unavailableWait = d } }
+
+// WithConfirmDelays sets the waits between retries of the "mark as SENT" write.
+// Default 100ms, 300ms, 900ms.
+func WithConfirmDelays(d ...time.Duration) Option { return func(r *Relay) { r.confirmDelays = d } }
+
+// WithRedactor cleans error text once, before it reaches last_error or the log.
+func WithRedactor(f func(string) string) Option { return func(r *Relay) { r.redact = f } }
+
+// WithBatchSize sets how many events one run claims. Default 10.
+func WithBatchSize(n int) Option { return func(r *Relay) { r.batchSize = n } }
+
+// WithDeliverTimeout bounds one Deliver call. Default 30s.
+func WithDeliverTimeout(d time.Duration) Option { return func(r *Relay) { r.deliverTimeout = d } }
+
+// WithLease sets how long a claimed event is held for its worker. Default 10m.
+func WithLease(d time.Duration) Option { return func(r *Relay) { r.lease = d } }
+
+// WithLogger sets the logger. Default slog.Default().
+func WithLogger(l *slog.Logger) Option { return func(r *Relay) { r.log = l } }
+
+// Relay moves events from the outbox to a Deliverer.
+type Relay struct {
+	pool      *pgxpool.Pool
+	deliverer Deliverer
+	log       *slog.Logger
+	redact    func(string) string
+
+	strategy        Strategy
+	retryBase       time.Duration
+	retryMax        time.Duration
+	maxAttempts     int
+	unavailableWait time.Duration
+	confirmDelays   []time.Duration
+	batchSize       int
+	deliverTimeout  time.Duration
+	lease           time.Duration
+
+	mu    sync.Mutex
+	stop  chan struct{}
+	done  chan struct{}
+	runMu sync.Mutex // one RunOnce at a time per relay
+}
+
+// NewRelay validates the configuration. The lease must cover the worst case of one run (every
+// claimed event waiting its turn behind slower ones), otherwise rows would be claimed again while
+// still queued and delivered twice (the original project audit 4, S3).
+func NewRelay(pool *pgxpool.Pool, d Deliverer, opts ...Option) (*Relay, error) {
+	if pool == nil {
+		return nil, errors.New("relevo: pool is required")
+	}
+	if d == nil {
+		return nil, errors.New("relevo: deliverer is required")
+	}
+	r := &Relay{
+		pool: pool, deliverer: d, log: slog.Default(), redact: func(s string) string { return s },
+		strategy:        Poll(5 * time.Second),
+		retryBase:       30 * time.Second,
+		retryMax:        30 * time.Minute,
+		maxAttempts:     8,
+		unavailableWait: 30 * time.Second,
+		confirmDelays:   []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, 900 * time.Millisecond},
+		batchSize:       10,
+		deliverTimeout:  30 * time.Second,
+		lease:           10 * time.Minute,
+	}
+	for _, o := range opts {
+		o(r)
+	}
+
+	switch {
+	case r.batchSize < 1:
+		return nil, errors.New("relevo: batch size must be at least 1")
+	case r.maxAttempts < 1:
+		return nil, errors.New("relevo: max attempts must be at least 1")
+	case r.deliverTimeout <= 0 || r.lease <= 0 || r.retryBase <= 0 || r.retryMax < r.retryBase:
+		return nil, errors.New("relevo: durations must be positive and retry max >= base")
+	case r.strategy.interval <= 0:
+		return nil, errors.New("relevo: poll interval must be positive")
+	case time.Duration(r.batchSize)*r.deliverTimeout > r.lease:
+		return nil, fmt.Errorf("relevo: lease %s is shorter than batch %d x delivery timeout %s: events would be claimed again while still queued",
+			r.lease, r.batchSize, r.deliverTimeout)
+	}
+	return r, nil
+}
+
+type claimed struct {
+	id       string
+	topic    string
+	payload  []byte
+	attempts int
+}
+
+// RunOnce claims the due events and delivers them one after another. It returns how many were
+// delivered and recorded as SENT.
+func (r *Relay) RunOnce(ctx context.Context) (int, error) {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
+
+	rows, err := r.claim(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	sent := 0
+	for _, c := range rows {
+		if r.process(ctx, c) {
+			sent++
+		}
+	}
+	return sent, nil
+}
+
+// claim takes due events and counts the attempt in ONE statement, so two workers cannot take the
+// same row. The returned attempts value is the fencing token of this claim.
+func (r *Relay) claim(ctx context.Context) ([]claimed, error) {
+	res, err := r.pool.Query(ctx,
+		`UPDATE relevo_outbox AS m
+		    SET attempts = m.attempts + 1,
+		        next_attempt_at = now() + make_interval(secs => $2),
+		        updated_at = now()
+		  WHERE m.id IN (
+		    SELECT id FROM relevo_outbox
+		     WHERE status = 'PENDING' AND next_attempt_at <= now()
+		     ORDER BY next_attempt_at
+		     LIMIT $1
+		     FOR UPDATE SKIP LOCKED)
+		RETURNING m.id, m.topic, m.payload, m.attempts`,
+		r.batchSize, r.lease.Seconds())
+	if err != nil {
+		return nil, fmt.Errorf("relevo: claim: %w", err)
+	}
+	defer res.Close()
+
+	var out []claimed
+	for res.Next() {
+		var c claimed
+		if err := res.Scan(&c.id, &c.topic, &c.payload, &c.attempts); err != nil {
+			return nil, fmt.Errorf("relevo: claim scan: %w", err)
+		}
+		out = append(out, c)
+	}
+	return out, res.Err()
+}
+
+// process delivers one claimed event and records the outcome. It reports whether the event ended
+// as SENT.
+func (r *Relay) process(ctx context.Context, c claimed) bool {
+	// Hard cap, checked before delivering: the attempts are spent and the result was never
+	// recorded. Delivering again would loop forever on a persistent write failure.
+	if c.attempts > r.maxAttempts {
+		r.markDead(c, maxAttemptsExceeded)
+		return false
+	}
+
+	// Outcome writes must survive a cancelled run context (shutdown), so they use their own.
+	err := r.deliver(ctx, c)
+	if err == nil {
+		return r.markSent(c)
+	}
+
+	switch {
+	case errors.Is(err, ErrUnavailable):
+		r.markUnavailable(c)
+	case errors.Is(err, ErrPermanent), c.attempts >= r.maxAttempts:
+		r.markDead(c, r.redact(err.Error()))
+	default:
+		r.markRetry(c, r.redact(err.Error()))
+	}
+	return false
+}
+
+// deliver calls the Deliverer with a timeout and turns a panic into an error.
+func (r *Relay) deliver(ctx context.Context, c claimed) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("deliverer panicked: %v", p)
+		}
+	}()
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deliverTimeout)
+	defer cancel()
+	return r.deliverer.Deliver(dctx, Delivery{ID: c.id, Topic: c.topic, Payload: c.payload, Attempt: c.attempts})
+}
+
+func (r *Relay) writeCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 10*time.Second)
+}
+
+// fenced runs an outcome write that only applies if the row is still the claimed one. A false
+// result means the row changed while the delivery was in the air: the outcome is discarded.
+func (r *Relay) fenced(c claimed, what, sql string, args ...any) bool {
+	ctx, cancel := r.writeCtx()
+	defer cancel()
+	all := append([]any{c.id, c.attempts}, args...)
+	tag, err := r.pool.Exec(ctx, sql, all...)
+	if err != nil {
+		r.log.Error("relevo: could not record outcome; the row stays leased and will be retried",
+			"event", c.id, "outcome", what, "err", r.redact(err.Error()))
+		return false
+	}
+	if tag.RowsAffected() == 0 {
+		r.log.Warn("relevo: row changed while the delivery was in flight; outcome discarded",
+			"event", c.id, "outcome", what)
+		return false
+	}
+	return true
+}
+
+// markSent retries only the write, never the delivery: the event already left.
+func (r *Relay) markSent(c claimed) bool {
+	const q = `UPDATE relevo_outbox
+	              SET status = 'SENT', sent_at = now(), last_error = NULL, updated_at = now()
+	            WHERE id = $1 AND status = 'PENDING' AND attempts = $2`
+	for i := 0; ; i++ {
+		ctx, cancel := r.writeCtx()
+		tag, err := r.pool.Exec(ctx, q, c.id, c.attempts)
+		cancel()
+		if err == nil {
+			if tag.RowsAffected() == 0 {
+				r.log.Warn("relevo: row changed while the delivery was in flight; confirmation discarded", "event", c.id)
+				return false
+			}
+			return true
+		}
+		if i >= len(r.confirmDelays) {
+			// Delivered but not recorded: never DEAD. The lease expires and the event is
+			// redelivered (at-least-once); the receiver dedups by Delivery.ID.
+			r.log.Error("relevo: delivered but could not record SENT; left to its lease",
+				"event", c.id, "err", r.redact(err.Error()))
+			return false
+		}
+		time.Sleep(r.confirmDelays[i])
+	}
+}
+
+func (r *Relay) markDead(c claimed, reason string) {
+	r.fenced(c, "dead",
+		`UPDATE relevo_outbox SET status = 'DEAD', last_error = $3, updated_at = now()
+		  WHERE id = $1 AND status = 'PENDING' AND attempts = $2`, reason)
+}
+
+func (r *Relay) markUnavailable(c claimed) {
+	r.fenced(c, "unavailable",
+		`UPDATE relevo_outbox
+		    SET attempts = GREATEST(attempts - 1, 0),
+		        next_attempt_at = now() + make_interval(secs => $3),
+		        updated_at = now()
+		  WHERE id = $1 AND status = 'PENDING' AND attempts = $2`, r.unavailableWait.Seconds())
+}
+
+func (r *Relay) markRetry(c claimed, reason string) {
+	r.fenced(c, "retry",
+		`UPDATE relevo_outbox
+		    SET next_attempt_at = now() + make_interval(secs => $3),
+		        last_error = $4, updated_at = now()
+		  WHERE id = $1 AND status = 'PENDING' AND attempts = $2`,
+		r.backoff(c.attempts).Seconds(), reason)
+}
+
+// backoff is min(max, base * 2^(attempts-1)).
+func (r *Relay) backoff(attempts int) time.Duration {
+	d := r.retryBase
+	for i := 1; i < attempts && d < r.retryMax; i++ {
+		d *= 2
+	}
+	if d > r.retryMax {
+		d = r.retryMax
+	}
+	return d
+}
+
+// Start runs the relay in the background until Stop. Calling Start twice is a no-op.
+func (r *Relay) Start(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stop != nil {
+		return
+	}
+	r.stop, r.done = make(chan struct{}), make(chan struct{})
+	go r.loop(ctx, r.stop, r.done)
+}
+
+func (r *Relay) loop(ctx context.Context, stop, done chan struct{}) {
+	defer close(done)
+	t := time.NewTicker(r.strategy.interval)
+	defer t.Stop()
+	for {
+		if _, err := r.RunOnce(ctx); err != nil && ctx.Err() == nil {
+			r.log.Error("relevo: run failed", "err", r.redact(err.Error()))
+		}
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Stop stops claiming and waits for the delivery in flight, up to ctx. Close the pool only after
+// it returns. It is safe to call again after a timeout to keep waiting.
+func (r *Relay) Stop(ctx context.Context) error {
+	r.mu.Lock()
+	stop, done := r.stop, r.done
+	r.mu.Unlock()
+	if stop == nil {
+		return nil
+	}
+	select {
+	case <-stop:
+	default:
+		close(stop)
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("relevo: stop: deliveries still in flight: %w", ctx.Err())
+	}
+}
