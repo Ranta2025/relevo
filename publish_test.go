@@ -143,6 +143,11 @@ func TestPublishRejectsInvalidEventsAndLeavesTableUnchanged(t *testing.T) {
 		"nil payload":     {Topic: "t"},
 		"invalid json":    {Topic: "t", Payload: json.RawMessage(`{nope`)},
 		"empty dedup key": {Topic: "t", DedupKey: " ", Payload: json.RawMessage(`{}`)},
+		// Postgres jsonb cannot store a NUL character: it must be refused before the insert,
+		// which would abort the caller's transaction.
+		"NUL in a string": {Topic: "t", Payload: json.RawMessage(`{"a":"x\u0000y"}`)},
+		"NUL in a key":    {Topic: "t", Payload: json.RawMessage(`{"a\u0000":1}`)},
+		"NUL nested":      {Topic: "t", Payload: json.RawMessage(`[{"deep":["ok","\u0000"]}]`)},
 	}
 	for name, e := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -188,3 +193,37 @@ func TestDatabaseRejectsImpossibleStates(t *testing.T) {
 }
 
 var _ pgx.Tx // keep the pgx import explicit for readers: Publish takes a pgx.Tx
+
+// An escaped backslash followed by "u0000" is the plain text \u0000, not a NUL: still valid.
+func TestPublishAcceptsALiteralBackslashU0000(t *testing.T) {
+	freshTable(t)
+	if _, err := publishIn(t, relevo.Event{Topic: "t", Payload: json.RawMessage(`{"a":"\\u0000"}`)}, true); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if n := count(t); n != 1 {
+		t.Fatalf("rows = %d, want 1", n)
+	}
+}
+
+// A refused event must not poison the caller's transaction: later statements still work.
+func TestPublishRefusalLeavesTheCallersTransactionUsable(t *testing.T) {
+	freshTable(t)
+	ctx := context.Background()
+	tx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // never leave locks behind if an assertion fails
+	if _, err := relevo.Publish(ctx, tx, relevo.Event{Topic: "t", Payload: json.RawMessage(`{"a":"\u0000"}`)}); !errors.Is(err, relevo.ErrInvalidEvent) {
+		t.Fatalf("err = %v, want ErrInvalidEvent", err)
+	}
+	if _, err := relevo.Publish(ctx, tx, relevo.Event{Topic: "t", Payload: json.RawMessage(`{"ok":true}`)}); err != nil {
+		t.Fatalf("transaction unusable after a refused event: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if n := count(t); n != 1 {
+		t.Fatalf("rows = %d, want 1", n)
+	}
+}

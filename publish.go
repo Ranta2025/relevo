@@ -1,6 +1,7 @@
 package relevo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,10 +18,44 @@ func (e Event) validate() error {
 		return fmt.Errorf("%w: payload is required", ErrInvalidEvent)
 	case !json.Valid(e.Payload):
 		return fmt.Errorf("%w: payload is not valid JSON", ErrInvalidEvent)
+	case hasNUL(e.Payload):
+		return fmt.Errorf("%w: payload contains a NUL character, which Postgres jsonb cannot store", ErrInvalidEvent)
 	case e.DedupKey != "" && strings.TrimSpace(e.DedupKey) == "":
 		return fmt.Errorf("%w: dedup key is blank", ErrInvalidEvent)
 	}
 	return nil
+}
+
+// hasNUL reports whether the (already valid) JSON holds a NUL in any string or object key.
+// The raw escape cannot be searched as bytes: `\\u0000` (an escaped backslash) is plain text.
+func hasNUL(raw json.RawMessage) bool {
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return false // json.Valid already accepted it; nothing more to refuse here
+	}
+	return containsNUL(v)
+}
+
+func containsNUL(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.ContainsRune(x, 0)
+	case []any:
+		for _, e := range x {
+			if containsNUL(e) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, e := range x {
+			if strings.ContainsRune(k, 0) || containsNUL(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Publish stores e in the caller's transaction and returns the event id.
