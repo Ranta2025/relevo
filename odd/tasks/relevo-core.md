@@ -31,7 +31,7 @@ Feature: a reusable Go library that publishes and consumes events without losing
 | T3 | S3,S4 | `Poll` strategy: claim, deliver via adapter, retry with backoff, dead-letter | inline | `7e1b550`, `15cfe5b` (review fix) |
 | T4 | S4 | Idempotent consumer + failure tests (relay crash, duplicate, adapter down) | inline | `74722ee` |
 | T5 | S3 | `PollWorkers`: `SKIP LOCKED`, N workers, no double claim (concurrency test) | inline | `e32fc9a` |
-| T6 | S3 | `ListenNotify` wake-up on top of the claim loop | inline | |
+| T6 | S3 | `ListenNotify` wake-up on top of the claim loop | inline | `5a991bd` |
 | T7 | S3 | `NATS` JetStream `Deliverer` (dedup via `Nats-Msg-Id`) | inline | |
 | T8 | S5 | Benchmark harness: load ramp, throughput and latency per strategy; `docs/results.md` | inline | |
 | T9 | S6,S9 | `docs/decisions.md` and README decision guide from T8 numbers | inline | |
