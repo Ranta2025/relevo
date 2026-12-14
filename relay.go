@@ -38,7 +38,8 @@ var (
 // ever being recorded (the original project audit rule: never deliver it again).
 const maxAttemptsExceeded = "max_attempts_exceeded"
 
-// notifyChannel is the Postgres channel Publish notifies and ListenNotify listens on.
+// notifyChannel is the Postgres channel Publish notifies and ListenNotify listens on. It is
+// concatenated into a LISTEN statement: keep it a compile-time constant, never caller input.
 const notifyChannel = "relevo_outbox"
 
 // listenRetry is the wait before the listener tries to reconnect.

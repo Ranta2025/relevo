@@ -82,8 +82,9 @@ func Publish(ctx context.Context, tx pgx.Tx, e Event) (string, error) {
 	if err == nil {
 		// Announce the new event. NOTIFY is delivered only when the transaction commits and is
 		// dropped on rollback, so listeners never hear about an event that does not exist. It is
-		// a wake-up hint only: the relay still finds events by polling if one is lost.
-		if _, nerr := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, e.Topic); nerr != nil {
+		// a wake-up hint only (empty payload: no topic leaks to other sessions, no size limit to hit):
+		// the relay still finds events by polling if one is lost.
+		if _, nerr := tx.Exec(ctx, `SELECT pg_notify($1, '')`, notifyChannel); nerr != nil {
 			return "", fmt.Errorf("relevo: publish: notify: %w", nerr)
 		}
 	}

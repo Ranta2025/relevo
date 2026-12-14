@@ -3,6 +3,7 @@ package relevo_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,8 +51,10 @@ func TestPublishNotifiesOnCommitOnly(t *testing.T) {
 	if _, err := publishIn(t, relevo.Event{Topic: "order.created", DedupKey: "k", Payload: json.RawMessage(`{}`)}, true); err != nil {
 		t.Fatal(err)
 	}
-	if p, ok := waitNotify(c, 3*time.Second); !ok || p != "order.created" {
-		t.Fatalf("committed publish: payload %q ok=%v, want topic order.created", p, ok)
+	// The notification is only a wake-up: it carries no payload, so it leaks no topic to other
+	// sessions and cannot hit Postgres' payload size limit.
+	if p, ok := waitNotify(c, 3*time.Second); !ok || p != "" {
+		t.Fatalf("committed publish: payload %q ok=%v, want an empty-payload notification", p, ok)
 	}
 
 	// A duplicate dedup key stores nothing new, so it has nothing to announce.
@@ -168,5 +171,17 @@ func TestNewRelayRejectsInvalidListenNotify(t *testing.T) {
 		if _, err := relevo.NewRelay(testPool, d, relevo.WithStrategy(s)); err == nil {
 			t.Fatal("invalid ListenNotify accepted")
 		}
+	}
+}
+
+// Review T6 (R1-001): a long topic used to make Publish fail because it was the NOTIFY payload.
+func TestPublishAcceptsALongTopic(t *testing.T) {
+	freshTable(t)
+	long := strings.Repeat("t", 9000)
+	if _, err := publishIn(t, relevo.Event{Topic: long, Payload: json.RawMessage(`{}`)}, true); err != nil {
+		t.Fatalf("publish with a 9000-byte topic: %v", err)
+	}
+	if n := count(t); n != 1 {
+		t.Fatalf("rows = %d, want 1", n)
 	}
 }
