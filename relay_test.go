@@ -274,7 +274,7 @@ func TestLeasedEventIsNotClaimedAgainUntilLeaseExpires(t *testing.T) {
 func requeue(t *testing.T, id string) {
 	t.Helper()
 	if _, err := testPool.Exec(context.Background(),
-		`UPDATE relevo_outbox SET attempts = 0, last_error = NULL, next_attempt_at = now() WHERE id = $1`, id); err != nil {
+		`UPDATE relevo_outbox SET attempts = 0, claims = claims + 1, last_error = NULL, next_attempt_at = now() WHERE id = $1`, id); err != nil {
 		t.Fatalf("requeue: %v", err)
 	}
 }

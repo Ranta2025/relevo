@@ -39,10 +39,20 @@ var (
 const maxAttemptsExceeded = "max_attempts_exceeded"
 
 // Strategy decides how the relay finds work.
-type Strategy struct{ interval time.Duration }
+type Strategy struct {
+	interval time.Duration
+	workers  int
+}
 
 // Poll claims due events every interval (the behaviour the original project runs today).
-func Poll(interval time.Duration) Strategy { return Strategy{interval: interval} }
+func Poll(interval time.Duration) Strategy { return PollWorkers(1, interval) }
+
+// PollWorkers runs n independent claim loops over the same table. They never take the same row
+// (FOR UPDATE SKIP LOCKED) and each works through its own batch, so the lease rule holds per
+// worker. Ordering across workers is not guaranteed. Keep n below the pool size.
+func PollWorkers(n int, interval time.Duration) Strategy {
+	return Strategy{interval: interval, workers: n}
+}
 
 // Option configures a Relay.
 type Option func(*Relay)
@@ -136,6 +146,8 @@ func NewRelay(pool *pgxpool.Pool, d Deliverer, opts ...Option) (*Relay, error) {
 		return nil, errors.New("relevo: durations must be positive and retry max >= base")
 	case r.strategy.interval <= 0:
 		return nil, errors.New("relevo: poll interval must be positive")
+	case r.strategy.workers < 1:
+		return nil, errors.New("relevo: workers must be at least 1")
 	case time.Duration(r.batchSize)*r.deliverTimeout > r.lease:
 		return nil, fmt.Errorf("relevo: lease %s is shorter than batch %d x delivery timeout %s: events would be claimed again while still queued",
 			r.lease, r.batchSize, r.deliverTimeout)
@@ -148,14 +160,12 @@ type claimed struct {
 	topic    string
 	payload  []byte
 	attempts int
+	claim    int // fencing token: monotonic, never refunded, bumped by every claim
 }
 
-// RunOnce claims the due events and delivers them one after another. It returns how many were
+// RunOnce claims the due events (safe to call from several goroutines: claims never overlap) and delivers them one after another. It returns how many were
 // delivered and recorded as SENT.
 func (r *Relay) RunOnce(ctx context.Context) (int, error) {
-	r.runMu.Lock()
-	defer r.runMu.Unlock()
-
 	rows, err := r.claim(ctx)
 	if err != nil {
 		return 0, err
@@ -171,11 +181,13 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 }
 
 // claim takes due events and counts the attempt in ONE statement, so two workers cannot take the
-// same row. The returned attempts value is the fencing token of this claim.
+// same row. The returned claims value is the fencing token of this claim: attempts can be
+// refunded (ErrUnavailable), claims never goes back, so a late write of an older claim cannot match.
 func (r *Relay) claim(ctx context.Context) ([]claimed, error) {
 	res, err := r.pool.Query(ctx,
 		`UPDATE relevo_outbox AS m
 		    SET attempts = m.attempts + 1,
+		        claims = m.claims + 1,
 		        next_attempt_at = now() + make_interval(secs => $2),
 		        updated_at = now()
 		  WHERE m.id IN (
@@ -184,7 +196,7 @@ func (r *Relay) claim(ctx context.Context) ([]claimed, error) {
 		     ORDER BY next_attempt_at
 		     LIMIT $1
 		     FOR UPDATE SKIP LOCKED)
-		RETURNING m.id, m.topic, m.payload, m.attempts`,
+		RETURNING m.id, m.topic, m.payload, m.attempts, m.claims`,
 		r.batchSize, r.lease.Seconds())
 	if err != nil {
 		return nil, fmt.Errorf("relevo: claim: %w", err)
@@ -194,7 +206,7 @@ func (r *Relay) claim(ctx context.Context) ([]claimed, error) {
 	var out []claimed
 	for res.Next() {
 		var c claimed
-		if err := res.Scan(&c.id, &c.topic, &c.payload, &c.attempts); err != nil {
+		if err := res.Scan(&c.id, &c.topic, &c.payload, &c.attempts, &c.claim); err != nil {
 			return nil, fmt.Errorf("relevo: claim scan: %w", err)
 		}
 		out = append(out, c)
@@ -250,7 +262,7 @@ func (r *Relay) writeCtx() (context.Context, context.CancelFunc) {
 func (r *Relay) fenced(c claimed, what, sql string, args ...any) bool {
 	ctx, cancel := r.writeCtx()
 	defer cancel()
-	all := append([]any{c.id, c.attempts}, args...)
+	all := append([]any{c.id, c.claim}, args...)
 	tag, err := r.pool.Exec(ctx, sql, all...)
 	if err != nil {
 		r.log.Error("relevo: could not record outcome; the row stays leased and will be retried",
@@ -269,10 +281,10 @@ func (r *Relay) fenced(c claimed, what, sql string, args ...any) bool {
 func (r *Relay) markSent(c claimed) bool {
 	const q = `UPDATE relevo_outbox
 	              SET status = 'SENT', sent_at = now(), last_error = NULL, updated_at = now()
-	            WHERE id = $1 AND status = 'PENDING' AND attempts = $2`
+	            WHERE id = $1 AND status = 'PENDING' AND claims = $2`
 	for i := 0; ; i++ {
 		ctx, cancel := r.writeCtx()
-		tag, err := r.pool.Exec(ctx, q, c.id, c.attempts)
+		tag, err := r.pool.Exec(ctx, q, c.id, c.claim)
 		cancel()
 		if err == nil {
 			if tag.RowsAffected() == 0 {
@@ -295,7 +307,7 @@ func (r *Relay) markSent(c claimed) bool {
 func (r *Relay) markDead(c claimed, reason string) {
 	r.fenced(c, "dead",
 		`UPDATE relevo_outbox SET status = 'DEAD', last_error = $3, updated_at = now()
-		  WHERE id = $1 AND status = 'PENDING' AND attempts = $2`, reason)
+		  WHERE id = $1 AND status = 'PENDING' AND claims = $2`, reason)
 }
 
 func (r *Relay) markUnavailable(c claimed) {
@@ -304,7 +316,7 @@ func (r *Relay) markUnavailable(c claimed) {
 		    SET attempts = GREATEST(attempts - 1, 0),
 		        next_attempt_at = now() + make_interval(secs => $3),
 		        updated_at = now()
-		  WHERE id = $1 AND status = 'PENDING' AND attempts = $2`, r.unavailableWait.Seconds())
+		  WHERE id = $1 AND status = 'PENDING' AND claims = $2`, r.unavailableWait.Seconds())
 }
 
 func (r *Relay) markRetry(c claimed, reason string) {
@@ -312,7 +324,7 @@ func (r *Relay) markRetry(c claimed, reason string) {
 		`UPDATE relevo_outbox
 		    SET next_attempt_at = now() + make_interval(secs => $3),
 		        last_error = $4, updated_at = now()
-		  WHERE id = $1 AND status = 'PENDING' AND attempts = $2`,
+		  WHERE id = $1 AND status = 'PENDING' AND claims = $2`,
 		r.backoff(c.attempts).Seconds(), reason)
 }
 
@@ -335,12 +347,18 @@ func (r *Relay) Start(ctx context.Context) {
 	if r.stop != nil {
 		return
 	}
-	r.stop, r.done = make(chan struct{}), make(chan struct{})
-	go r.loop(ctx, r.stop, r.done)
+	stop, done := make(chan struct{}), make(chan struct{})
+	r.stop, r.done = stop, done
+
+	var wg sync.WaitGroup
+	for i := 0; i < r.strategy.workers; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); r.loop(ctx, stop) }()
+	}
+	go func() { wg.Wait(); close(done) }()
 }
 
-func (r *Relay) loop(ctx context.Context, stop, done chan struct{}) {
-	defer close(done)
+func (r *Relay) loop(ctx context.Context, stop chan struct{}) {
 	t := time.NewTicker(r.strategy.interval)
 	defer t.Stop()
 	for {
@@ -366,8 +384,9 @@ func (r *Relay) loop(ctx context.Context, stop, done chan struct{}) {
 	}
 }
 
-// Stop stops claiming and waits for the delivery in flight, up to ctx. Close the pool only after
-// it returns. It is safe to call again after a timeout to keep waiting.
+// Stop stops claiming and waits for the deliveries in flight, up to ctx. Close the pool only
+// after it returns. It is safe to call again after a timeout to keep waiting, and from several
+// goroutines at once.
 func (r *Relay) Stop(ctx context.Context) error {
 	// The close happens under the mutex: two concurrent Stop calls must not both close the channel.
 	r.mu.Lock()

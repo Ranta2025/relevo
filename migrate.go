@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS relevo_outbox (
   status          text        NOT NULL DEFAULT 'PENDING'
                   CHECK (status IN ('PENDING', 'SENT', 'DEAD')),
   attempts        integer     NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  claims          integer     NOT NULL DEFAULT 0 CHECK (claims >= 0),
   next_attempt_at timestamptz NOT NULL DEFAULT now(),
   last_error      text,
   sent_at         timestamptz,
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS relevo_outbox (
   CONSTRAINT relevo_sent_has_time CHECK (status <> 'SENT' OR sent_at IS NOT NULL),
   CONSTRAINT relevo_dead_has_error CHECK (status <> 'DEAD' OR last_error IS NOT NULL)
 );
+ALTER TABLE relevo_outbox ADD COLUMN IF NOT EXISTS claims integer NOT NULL DEFAULT 0 CHECK (claims >= 0);
 CREATE UNIQUE INDEX IF NOT EXISTS relevo_outbox_dedup
   ON relevo_outbox (topic, dedup_key) WHERE dedup_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS relevo_outbox_due
