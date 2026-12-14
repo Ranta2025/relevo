@@ -79,6 +79,14 @@ func Publish(ctx context.Context, tx pgx.Tx, e Event) (string, error) {
 		 VALUES ($1, $2, $3)
 		 ON CONFLICT (topic, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
 		 RETURNING id`, e.Topic, dedup, []byte(e.Payload)).Scan(&id)
+	if err == nil {
+		// Announce the new event. NOTIFY is delivered only when the transaction commits and is
+		// dropped on rollback, so listeners never hear about an event that does not exist. It is
+		// a wake-up hint only: the relay still finds events by polling if one is lost.
+		if _, nerr := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, e.Topic); nerr != nil {
+			return "", fmt.Errorf("relevo: publish: notify: %w", nerr)
+		}
+	}
 	if err == pgx.ErrNoRows {
 		// Duplicate dedup key: hand back the event that already holds it.
 		err = tx.QueryRow(ctx,

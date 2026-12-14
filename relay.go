@@ -38,14 +38,31 @@ var (
 // ever being recorded (the original project audit rule: never deliver it again).
 const maxAttemptsExceeded = "max_attempts_exceeded"
 
+// notifyChannel is the Postgres channel Publish notifies and ListenNotify listens on.
+const notifyChannel = "relevo_outbox"
+
+// listenRetry is the wait before the listener tries to reconnect.
+const listenRetry = 500 * time.Millisecond
+
 // Strategy decides how the relay finds work.
 type Strategy struct {
 	interval time.Duration
 	workers  int
+	listen   bool
 }
 
 // Poll claims due events every interval (the behaviour the original project runs today).
 func Poll(interval time.Duration) Strategy { return PollWorkers(1, interval) }
+
+// ListenNotify is PollWorkers plus a wake-up: Publish sends a Postgres NOTIFY on commit and a
+// dedicated connection (LISTEN) wakes the workers at once, so delivery does not wait for a poll
+// tick. fallback is the polling interval that still runs underneath: it catches lost
+// notifications, the events a backoff or lease makes due later, and everything while the listening
+// connection is down (it reconnects by itself and then wakes the workers). The listener holds one
+// connection outside the pool for the relay's lifetime.
+func ListenNotify(n int, fallback time.Duration) Strategy {
+	return Strategy{interval: fallback, workers: n, listen: true}
+}
 
 // PollWorkers runs n independent claim loops over the same table. They never take the same row
 // (FOR UPDATE SKIP LOCKED) and each works through its own batch, so the lease rule holds per
@@ -167,22 +184,27 @@ type claimed struct {
 // RunOnce claims the due events (safe to call from several goroutines: claims never overlap) and delivers them one after another. It returns how many were
 // delivered and recorded as SENT.
 func (r *Relay) RunOnce(ctx context.Context) (int, error) {
+	sent, _, err := r.run(ctx)
+	return sent, err
+}
+
+// run is RunOnce that also reports how many events it claimed, so a loop can tell a full batch
+// (more work probably waits) from a short one.
+func (r *Relay) run(ctx context.Context) (sent, claimedN int, err error) {
 	if r.strategy.workers == 1 {
 		r.serial.Lock()
 		defer r.serial.Unlock()
 	}
 	rows, err := r.claim(ctx)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-
-	sent := 0
 	for _, c := range rows {
 		if r.process(ctx, c) {
 			sent++
 		}
 	}
-	return sent, nil
+	return sent, len(rows), nil
 }
 
 // claim takes due events and counts the attempt in ONE statement, so two workers cannot take the
@@ -368,15 +390,21 @@ func (r *Relay) Start(ctx context.Context) {
 	stop, done := make(chan struct{}), make(chan struct{})
 	r.stop, r.done = stop, done
 
+	wakes := make([]chan struct{}, r.strategy.workers)
 	var wg sync.WaitGroup
-	for i := 0; i < r.strategy.workers; i++ {
+	for i := range wakes {
+		wakes[i] = make(chan struct{}, 1)
 		wg.Add(1)
-		go func() { defer wg.Done(); r.loop(ctx, stop) }()
+		go func(wake <-chan struct{}) { defer wg.Done(); r.loop(ctx, stop, wake) }(wakes[i])
+	}
+	if r.strategy.listen {
+		wg.Add(1)
+		go func() { defer wg.Done(); r.listenLoop(ctx, stop, wakes) }()
 	}
 	go func() { wg.Wait(); close(done) }()
 }
 
-func (r *Relay) loop(ctx context.Context, stop chan struct{}) {
+func (r *Relay) loop(ctx context.Context, stop chan struct{}, wake <-chan struct{}) {
 	t := time.NewTicker(r.strategy.interval)
 	defer t.Stop()
 	for {
@@ -389,8 +417,12 @@ func (r *Relay) loop(ctx context.Context, stop chan struct{}) {
 			return
 		default:
 		}
-		if _, err := r.RunOnce(ctx); err != nil && ctx.Err() == nil {
+		_, claimedN, err := r.run(ctx)
+		if err != nil && ctx.Err() == nil {
 			r.log.Error("relevo: run failed", "err", r.redact(err.Error()))
+		}
+		if err == nil && claimedN >= r.batchSize {
+			continue // a full batch: more is probably due, do not wait for a tick or a wake-up
 		}
 		select {
 		case <-stop:
@@ -398,7 +430,84 @@ func (r *Relay) loop(ctx context.Context, stop chan struct{}) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-wake:
 		}
+	}
+}
+
+// listenLoop keeps one LISTEN connection alive and wakes every worker on each notification. While
+// it is down the workers keep polling at the fallback interval.
+func (r *Relay) listenLoop(ctx context.Context, stop chan struct{}, wakes []chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		default:
+		}
+		err := r.listenOnce(ctx, stop, wakes)
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		default:
+		}
+		r.log.Warn("relevo: listener lost; polling continues and it will reconnect", "err", r.redact(fmt.Sprint(err)))
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		case <-time.After(listenRetry):
+		}
+	}
+}
+
+func wakeAll(wakes []chan struct{}) {
+	for _, w := range wakes {
+		select {
+		case w <- struct{}{}:
+		default: // already pending: wake-ups coalesce
+		}
+	}
+}
+
+func (r *Relay) listenOnce(ctx context.Context, stop chan struct{}, wakes []chan struct{}) error {
+	pc, err := r.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	// Hijack: the connection leaves the pool, so a LISTEN never leaks into it, and we close it.
+	conn := pc.Hijack()
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(cctx)
+	}()
+
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-lctx.Done():
+		}
+	}()
+
+	if _, err := conn.Exec(lctx, "LISTEN "+notifyChannel); err != nil {
+		return err
+	}
+	// Anything published before the LISTEN took effect (or while we were disconnected) sent no
+	// notification we could hear: wake the workers once so they look.
+	wakeAll(wakes)
+	for {
+		if _, err := conn.WaitForNotification(lctx); err != nil {
+			return err
+		}
+		wakeAll(wakes)
 	}
 }
 
