@@ -344,6 +344,15 @@ func (r *Relay) loop(ctx context.Context, stop, done chan struct{}) {
 	t := time.NewTicker(r.strategy.interval)
 	defer t.Stop()
 	for {
+		// Stop wins over a ready ticker: a select picks among ready cases at random, so the
+		// request is checked on its own before every run.
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		default:
+		}
 		if _, err := r.RunOnce(ctx); err != nil && ctx.Err() == nil {
 			r.log.Error("relevo: run failed", "err", r.redact(err.Error()))
 		}
@@ -360,16 +369,19 @@ func (r *Relay) loop(ctx context.Context, stop, done chan struct{}) {
 // Stop stops claiming and waits for the delivery in flight, up to ctx. Close the pool only after
 // it returns. It is safe to call again after a timeout to keep waiting.
 func (r *Relay) Stop(ctx context.Context) error {
+	// The close happens under the mutex: two concurrent Stop calls must not both close the channel.
 	r.mu.Lock()
 	stop, done := r.stop, r.done
+	if stop != nil {
+		select {
+		case <-stop:
+		default:
+			close(stop)
+		}
+	}
 	r.mu.Unlock()
 	if stop == nil {
 		return nil
-	}
-	select {
-	case <-stop:
-	default:
-		close(stop)
 	}
 	select {
 	case <-done:

@@ -435,3 +435,65 @@ func TestStartDeliversInBackgroundAndStopWaitsForInFlight(t *testing.T) {
 		t.Fatalf("in-flight delivery was not recorded before Stop returned: %+v", s)
 	}
 }
+
+func TestConcurrentStopDoesNotPanic(t *testing.T) {
+	freshTable(t)
+	r := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error { return nil }),
+		relevo.WithStrategy(relevo.Poll(5*time.Millisecond)))
+	r.Start(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		go func() { errs <- r.Stop(ctx) }() // a double close would panic and fail the whole run
+	}
+	for i := 0; i < 16; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	}
+}
+
+// Once Stop is requested the relay must not start another run, even when the poll ticker is
+// already ready (a select picks among ready cases at random).
+func TestStopPreventsNewClaimsWhileARunIsInFlight(t *testing.T) {
+	for i := 0; i < 12; i++ {
+		freshTable(t)
+		first := publishOne(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		r := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			return nil
+		}), relevo.WithStrategy(relevo.Poll(5*time.Millisecond)), relevo.WithBatchSize(1))
+
+		r.Start(context.Background())
+		<-started
+		second := publishOne(t)           // arrives after the first claim; only a new run could take it
+		time.Sleep(20 * time.Millisecond) // let the ticker become ready
+		stopped := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			stopped <- r.Stop(ctx)
+		}()
+		time.Sleep(20 * time.Millisecond) // Stop has closed the channel by now
+		close(release)
+		if err := <-stopped; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+
+		if s := state(t, first); s.Status != "SENT" {
+			t.Fatalf("iteration %d: in-flight event not recorded: %+v", i, s)
+		}
+		if s := state(t, second); s.Attempts != 0 || s.Status != "PENDING" {
+			t.Fatalf("iteration %d: relay claimed work after Stop was requested: %+v", i, s)
+		}
+	}
+}
