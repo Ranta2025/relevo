@@ -29,17 +29,19 @@ func percentile(samples []time.Duration, p float64) time.Duration {
 // verdict classifies one step of the ramp:
 //   - generator-limited: the publishers could not even offer 90% of the target rate, so the step
 //     measures the load generator, not the relay;
-//   - saturated: after the drain period the relay still had not delivered 99% of what was
-//     published, so the backlog was growing (delivered counts everything delivered by then; judging
-//     by the publishing window alone would blame a poll interval for events that were merely
-//     waiting for the next tick);
+//   - saturated: the relay did not keep the pace. Either 1% or more of what was published was
+//     still undelivered when the drain period ended, or it needed more than 25% extra time beyond
+//     the publishing window to deliver it (elapsed runs until the last delivery). Judging by the
+//     window alone would blame a poll interval for events that were merely waiting for the next
+//     tick; judging only by "fully drained" would call a relay that caught up with the help of the
+//     drain period healthy;
 //   - ok otherwise.
-func verdict(target, published, delivered int, window time.Duration) string {
+func verdict(target, published, delivered int, window, elapsed time.Duration) string {
 	offered := float64(published) / window.Seconds()
 	switch {
 	case offered < 0.9*float64(target):
 		return "generator-limited"
-	case float64(delivered) < 0.99*float64(published):
+	case float64(delivered) < 0.99*float64(published), elapsed > window+window/4:
 		return "saturated"
 	}
 	return "ok"

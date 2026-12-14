@@ -122,7 +122,7 @@ func run() int {
 			fmt.Printf("| %s | %d | %.0f | %.0f | %d | %s | %s | %s |\n", name, rate,
 				float64(r.published)/cfg.duration.Seconds(), float64(r.delivered)/r.elapsed.Seconds(),
 				r.published-r.delivered, round(r.p50), round(r.p99),
-				verdict(rate, r.published, r.delivered, cfg.duration))
+				verdict(rate, r.published, r.delivered, cfg.duration, r.elapsed))
 			fmt.Fprintf(os.Stderr, "done %s @ %d/s\n", name, rate)
 		}
 	}

@@ -32,18 +32,20 @@ func TestVerdict(t *testing.T) {
 		name                 string
 		target               int
 		published, delivered int
-		duration             time.Duration
+		duration, elapsed    time.Duration
 		want                 string
 	}{
-		{"keeps up", 500, 5000, 5000, 10 * time.Second, "ok"},
-		{"a few left after the drain is fine", 500, 5000, 4960, 10 * time.Second, "ok"},
-		{"2% still undrained after the drain is saturated", 500, 5000, 4900, 10 * time.Second, "saturated"},
-		{"backlog grows", 500, 5000, 3000, 10 * time.Second, "saturated"},
-		{"generator cannot reach the target", 20000, 100000, 100000, 10 * time.Second, "generator-limited"},
-		{"generator-limited wins over saturation", 20000, 100000, 40000, 10 * time.Second, "generator-limited"},
+		{"keeps up", 500, 5000, 5000, 10 * time.Second, 10 * time.Second, "ok"},
+		{"drained within a quarter of extra time", 500, 5000, 5000, 10 * time.Second, 12 * time.Second, "ok"},
+		{"fully drained but only after 60% extra time", 500, 5000, 5000, 10 * time.Second, 16 * time.Second, "saturated"},
+		{"a few left after the drain is fine", 500, 5000, 4960, 10 * time.Second, 10 * time.Second, "ok"},
+		{"2% still undrained after the drain is saturated", 500, 5000, 4900, 10 * time.Second, 10 * time.Second, "saturated"},
+		{"backlog grows", 500, 5000, 3000, 10 * time.Second, 15 * time.Second, "saturated"},
+		{"generator cannot reach the target", 20000, 100000, 100000, 10 * time.Second, 10 * time.Second, "generator-limited"},
+		{"generator-limited wins over saturation", 20000, 100000, 40000, 10 * time.Second, 15 * time.Second, "generator-limited"},
 	}
 	for _, c := range cases {
-		if got := verdict(c.target, c.published, c.delivered, c.duration); got != c.want {
+		if got := verdict(c.target, c.published, c.delivered, c.duration, c.elapsed); got != c.want {
 			t.Errorf("%s: verdict = %q, want %q", c.name, got, c.want)
 		}
 	}
