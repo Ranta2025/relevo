@@ -26,7 +26,7 @@ Feature: a reusable Go library that publishes and consumes events without losing
 
 | ID | Spec | What | Route | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S1 | Read the original project's outbox, invariants migration and concurrency audit; write `docs/design.md` (problem, non-goals, data model, claim protocol) | inline | DONE_T1 |
+| T1 | S1 | Read the original project's outbox, invariants migration and concurrency audit; write `docs/design.md` (problem, non-goals, data model, claim protocol) | inline | `adefc04` |
 | T2 | S2 | Outbox table + `Publish(tx, event)` + SQL migration, with integration tests (Testcontainers) | inline | |
 | T3 | S3,S4 | `Poll` strategy: claim, deliver via adapter, retry with backoff, dead-letter | inline | |
 | T4 | S4 | Idempotent consumer + failure tests (relay crash, duplicate, adapter down) | inline | |
