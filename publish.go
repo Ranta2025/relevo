@@ -1,0 +1,57 @@
+package relevo
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func (e Event) validate() error {
+	switch {
+	case strings.TrimSpace(e.Topic) == "":
+		return fmt.Errorf("%w: topic is required", ErrInvalidEvent)
+	case len(e.Payload) == 0:
+		return fmt.Errorf("%w: payload is required", ErrInvalidEvent)
+	case !json.Valid(e.Payload):
+		return fmt.Errorf("%w: payload is not valid JSON", ErrInvalidEvent)
+	case e.DedupKey != "" && strings.TrimSpace(e.DedupKey) == "":
+		return fmt.Errorf("%w: dedup key is blank", ErrInvalidEvent)
+	}
+	return nil
+}
+
+// Publish stores e in the caller's transaction and returns the event id.
+//
+// The row commits or rolls back with the business change, so an event never exists for a change
+// that did not happen and is never lost for one that did. When e.DedupKey was already published
+// on the same topic, nothing new is stored and the existing event id is returned.
+func Publish(ctx context.Context, tx pgx.Tx, e Event) (string, error) {
+	if err := e.validate(); err != nil {
+		return "", err
+	}
+
+	var dedup *string
+	if e.DedupKey != "" {
+		dedup = &e.DedupKey
+	}
+
+	var id string
+	err := tx.QueryRow(ctx,
+		`INSERT INTO relevo_outbox (topic, dedup_key, payload)
+		 VALUES ($1, $2, $3)
+		 ON CONFLICT (topic, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+		 RETURNING id`, e.Topic, dedup, []byte(e.Payload)).Scan(&id)
+	if err == pgx.ErrNoRows {
+		// Duplicate dedup key: hand back the event that already holds it.
+		err = tx.QueryRow(ctx,
+			`SELECT id FROM relevo_outbox WHERE topic = $1 AND dedup_key = $2`,
+			e.Topic, e.DedupKey).Scan(&id)
+	}
+	if err != nil {
+		return "", fmt.Errorf("relevo: publish: %w", err)
+	}
+	return id, nil
+}
