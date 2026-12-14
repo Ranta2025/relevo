@@ -105,10 +105,11 @@ type Relay struct {
 	deliverTimeout  time.Duration
 	lease           time.Duration
 
-	mu    sync.Mutex
-	stop  chan struct{}
-	done  chan struct{}
-	runMu sync.Mutex // one RunOnce at a time per relay
+	mu     sync.Mutex
+	stop   chan struct{}
+	done   chan struct{}
+	serial sync.Mutex // held by RunOnce when the strategy has a single worker
+	runMu  sync.Mutex // one RunOnce at a time per relay
 }
 
 // NewRelay validates the configuration. The lease must cover the worst case of one run (every
@@ -166,6 +167,10 @@ type claimed struct {
 // RunOnce claims the due events (safe to call from several goroutines: claims never overlap) and delivers them one after another. It returns how many were
 // delivered and recorded as SENT.
 func (r *Relay) RunOnce(ctx context.Context) (int, error) {
+	if r.strategy.workers == 1 {
+		r.serial.Lock()
+		defer r.serial.Unlock()
+	}
 	rows, err := r.claim(ctx)
 	if err != nil {
 		return 0, err

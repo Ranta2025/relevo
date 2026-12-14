@@ -212,3 +212,39 @@ func TestLateOutcomeOfAnOlderClaimIsDiscardedAfterAnUnavailableRefund(t *testing
 		t.Fatalf("late write of claim #1 was applied: %+v", s)
 	}
 }
+
+// Review finding R3-001: with a single worker (Poll) a Deliverer written for one-at-a-time use
+// must keep getting one-at-a-time calls, even if the host also calls RunOnce by hand.
+func TestPollKeepsDeliveriesSerialEvenWithConcurrentRunOnce(t *testing.T) {
+	freshTable(t)
+	publishMany(t, 30)
+	var f inflight
+	r := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error {
+		f.enter()
+		time.Sleep(5 * time.Millisecond)
+		f.leave()
+		return nil
+	}), relevo.WithStrategy(relevo.Poll(5*time.Millisecond)), relevo.WithBatchSize(3))
+
+	r.Start(context.Background())
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				_, _ = r.RunOnce(context.Background())
+			}
+		}()
+	}
+	wg.Wait()
+	waitFor(t, "all SENT", func() bool { return countStatus(t, "SENT") == 30 })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := r.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if m := atomic.LoadInt32(&f.max); m != 1 {
+		t.Fatalf("max in flight = %d, want 1 for a single-worker relay", m)
+	}
+}
