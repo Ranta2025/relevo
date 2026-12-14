@@ -161,3 +161,44 @@ func TestMigrateGivesUpWaitingForTheLock(t *testing.T) {
 		t.Fatal("Migrate is still waiting for the lock after 5s")
 	}
 }
+
+// requeueDeadSQL is the statement docs/decisions.md gives operators to retry a DEAD event. It must
+// bump claims (the fencing token) so a late write of the old delivery cannot apply to the new life.
+const requeueDeadSQL = `UPDATE relevo_outbox
+   SET status = 'PENDING', attempts = 0, claims = claims + 1,
+       last_error = NULL, next_attempt_at = now(), updated_at = now()
+ WHERE id = $1 AND status = 'DEAD'`
+
+func TestDocumentedRequeueOfADeadEventDeliversItAgain(t *testing.T) {
+	freshTable(t)
+	id := publishOne(t)
+
+	failing := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error {
+		return errors.Join(relevo.ErrPermanent, errBoom)
+	}))
+	runOnce(t, failing)
+	if s := state(t, id); s.Status != "DEAD" {
+		t.Fatalf("setup: state = %+v, want DEAD", s)
+	}
+
+	tag, err := testPool.Exec(context.Background(), requeueDeadSQL, id)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("documented requeue: rows=%d err=%v", tag.RowsAffected(), err)
+	}
+	if s := state(t, id); s.Status != "PENDING" || s.Attempts != 0 || s.LastError != nil {
+		t.Fatalf("after requeue: %+v", s)
+	}
+
+	ok := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error { return nil }))
+	if n := runOnce(t, ok); n != 1 {
+		t.Fatalf("requeued event delivered %d times, want 1", n)
+	}
+	if s := state(t, id); s.Status != "SENT" {
+		t.Fatalf("final state = %+v", s)
+	}
+
+	// The statement only touches DEAD events: a SENT one is left alone.
+	if tag, err := testPool.Exec(context.Background(), requeueDeadSQL, id); err != nil || tag.RowsAffected() != 0 {
+		t.Fatalf("requeue of a SENT event: rows=%d err=%v, want 0", tag.RowsAffected(), err)
+	}
+}
