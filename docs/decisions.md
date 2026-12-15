@@ -96,16 +96,10 @@ Each row is a test. "Expected" is what the library guarantees; the test name is 
   the content if the payload can change.
 - **`DEAD` is a decision for a human.** It can mean "never delivered" or, when it happens on the last
   attempt after a lost confirmation, "delivered but never recorded". Check the receiver before
-  requeueing. To requeue (this statement is tested):
-
-  ```sql
-  UPDATE relevo_outbox
-     SET status = 'PENDING', attempts = 0, claims = claims + 1,
-         last_error = NULL, next_attempt_at = now(), updated_at = now()
-   WHERE id = $1 AND status = 'DEAD';
-  ```
-
-  `claims = claims + 1` is not optional: it invalidates the outcome of any delivery still in flight.
+  requeueing. Inspect with `relevo.ListDead(ctx, pool, limit)` and requeue with
+  `relevo.Requeue(ctx, pool, ids...)`: it resets the attempts, clears the error, makes the event due
+  now, wakes a `ListenNotify` relay and ignores ids that are not `DEAD`. It bumps `claims`, which is
+  not optional: it invalidates the outcome of any delivery still in flight. Both accept a `pgx.Tx`.
 - **Under `REPEATABLE READ`/`SERIALIZABLE`**, publishing a `DedupKey` that another transaction
   committed after your snapshot fails with a serialization failure (`40001`): retry the transaction.
 - **JetStream duplicate window.** The stream's `Duplicates` window must be longer than the relay's
@@ -140,4 +134,5 @@ Each row is a test. "Expected" is what the library guarantees; the test name is 
   `Stop`, and the listener-backoff test does not drive consecutive connection failures before
   `LISTEN`, so the growth of the wait in the live loop is covered by the pure schedule tests and not
   end to end.
-- No code path requeues a `DEAD` event; it is the SQL above, on purpose.
+- `Requeue` is by id only: no filter by topic, no automatic requeue, no CLI. Deciding that a dead event is
+  safe to resend is a human's job (see the `DEAD` note in section 4).

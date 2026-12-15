@@ -66,7 +66,7 @@ Decisions inherited from the original project:
 - **Partial index on `PENDING`** keeps the due-scan small as history grows.
 - **`dedup_key` makes `Publish` idempotent** (`ON CONFLICT DO NOTHING`), as `entry_id UNIQUE` does in the original project.
 - **Invariants are CHECK constraints**, so the database rejects impossible states (`SENT` without a timestamp, `DEAD` without a reason). The original project added them with `NOT VALID` because it had old rows; a fresh install can validate them from day one.
-- **The dead-letter set is the rows with `status = 'DEAD'`**, exposed through a `relevo_dead_letters` view. One table keeps `Publish`, claim and DLQ in one place and makes "requeue a dead event" a single `UPDATE`.
+- **The dead-letter set is the rows with `status = 'DEAD'`**, listed with `ListDead` and put back with `Requeue`. One table keeps `Publish`, claim and DLQ in one place and makes "requeue a dead event" a single `UPDATE`.
 
 ## 5. Claim protocol
 

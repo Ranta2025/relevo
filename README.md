@@ -162,6 +162,16 @@ relay is down, slow or stuck on a failing destination. `relevo_outbox_dead > 0` 
 human. The observer runs on the delivery path, so it must be fast; a panic in it is caught and
 never stops a delivery. Labels are `topic`, `outcome` and `reason`, never the event id.
 
+## Dead events
+
+An event that gives up ends `DEAD` with its last error. Look at them, then put back the ones that are
+safe to resend (a `DEAD` event can mean "delivered but never recorded": check the receiver first):
+
+```go
+dead, _ := relevo.ListDead(ctx, pool, 50)     // oldest first; ID, Topic, Payload, LastError, Attempts
+n, _ := relevo.Requeue(ctx, pool, dead[0].ID) // PENDING again, due now; returns how many it requeued
+```
+
 ## Guarantees
 
 - **At-least-once, never silent loss.** A committed event is delivered or ends `DEAD` with its error.
@@ -183,6 +193,7 @@ logic, no ordering, no exactly-once. It does not decide where events go or what 
 | `publish.go`, `migrate.go`, `event.go` | the outbox table and `Publish` |
 | `relay.go` | claim, deliver, retry, `DEAD`, strategies, `Start`/`Stop` |
 | `consumer.go` | `ProcessOnce` and `PurgeProcessed` for receivers |
+| `requeue.go` | `ListDead` and `Requeue` for dead events |
 | `observer.go`, `stats.go` | `Observer` hooks and the `Stats` snapshot |
 | `natsdeliver/` | JetStream `Deliverer` |
 | `promobs/` | Prometheus metrics for the observer and the outbox gauges |
