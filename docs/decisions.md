@@ -114,9 +114,11 @@ Each row is a test. "Expected" is what the library guarantees; the test name is 
 
 ## 5. Known limits and open follow-ups
 
-- `Stop` cannot interrupt a claim query that is waiting for a connection from a saturated pool. It
-  affects every strategy; the fix is a stop-aware context for the claim.
-- The `ListenNotify` listener reconnects every 500 ms with no backoff or jitter.
+- `Stop` frees a worker that is waiting for a connection from a saturated pool, but a claim
+  statement that already started is never abandoned (it runs under its own 30 s deadline), so a `Stop`
+  can wait for it.
+- The `ListenNotify` listener reconnects with exponential backoff (0.5 s doubling to 30 s) and
+  +/-20% jitter, starting over after any connection that reached `LISTEN`.
 - Under `ListenNotify` each notification wakes every worker, so a high publish rate multiplies claim
   queries by the number of workers (coalesced per worker). It is the price of low latency.
 - The `relevo-bench` orchestrator was verified by running it, not by unit tests, and has not been

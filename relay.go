@@ -235,7 +235,19 @@ func (r *Relay) run(ctx context.Context) (sent, claimedN int, err error) {
 // same row. The returned claims value is the fencing token of this claim: attempts can be
 // refunded (ErrUnavailable), claims never goes back, so a late write of an older claim cannot match.
 func (r *Relay) claim(ctx context.Context) ([]claimed, error) {
-	res, err := r.pool.Query(ctx,
+	// ctx bounds only the wait for a connection (a worker blocked on a saturated pool must be
+	// freed by Stop). Once the connection is ours the statement runs detached from ctx, with its own
+	// deadline: abandoning an UPDATE the server may already have applied would leave events claimed
+	// by nobody until their lease expires.
+	conn, err := r.pool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("relevo: claim: %w", err)
+	}
+	defer conn.Release()
+	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimTimeout)
+	defer cancel()
+
+	res, err := conn.Query(qctx,
 		`UPDATE relevo_outbox AS m
 		    SET attempts = m.attempts + 1,
 		        claims = m.claims + 1,
@@ -303,6 +315,9 @@ func (r *Relay) deliver(ctx context.Context, c claimed) (err error) {
 	defer cancel()
 	return r.deliverer.Deliver(dctx, Delivery{ID: c.id, Topic: c.topic, Payload: c.payload, Attempt: c.attempts})
 }
+
+// claimTimeout bounds the claim statement once a connection has been obtained.
+const claimTimeout = 30 * time.Second
 
 // writeTimeout bounds each outcome write. The lease budget counts it (see NewRelay).
 const writeTimeout = 5 * time.Second
@@ -431,6 +446,17 @@ func (r *Relay) Start(ctx context.Context) {
 func (r *Relay) loop(ctx context.Context, stop chan struct{}, wake <-chan struct{}) {
 	t := time.NewTicker(r.strategy.interval)
 	defer t.Stop()
+	// runCtx ends when Stop is requested, so a worker waiting for a pooled connection is released.
+	// Deliveries already claimed are not affected: they run detached from it (see process).
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	go func() {
+		select {
+		case <-stop:
+			cancelRun()
+		case <-runCtx.Done():
+		}
+	}()
 	for {
 		// Stop wins over a ready ticker: a select picks among ready cases at random, so the
 		// request is checked on its own before every run.
@@ -441,8 +467,8 @@ func (r *Relay) loop(ctx context.Context, stop chan struct{}, wake <-chan struct
 			return
 		default:
 		}
-		_, claimedN, err := r.run(ctx)
-		if err != nil && ctx.Err() == nil {
+		_, claimedN, err := r.run(runCtx)
+		if err != nil && runCtx.Err() == nil {
 			r.log.Error("relevo: run failed", "err", r.redact(err.Error()))
 		}
 		if err == nil && claimedN >= r.batchSize {
