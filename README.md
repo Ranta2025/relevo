@@ -1,5 +1,7 @@
 # Relevo
 
+[![ci](https://github.com/Ranta2025/relevo/actions/workflows/ci.yml/badge.svg)](https://github.com/Ranta2025/relevo/actions/workflows/ci.yml)
+
 Reliable event delivery for Go services that already use Postgres: publish an event **in the same
 transaction as your data**, and Relevo delivers it later without losing it and without delivering it
 twice by accident.
