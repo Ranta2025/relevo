@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+
+      - name: build everything, including the commands
+        run: go build ./...
+
+      - name: vet
+        run: go vet ./...
+
+      # The tests start Postgres and NATS with Testcontainers: Docker is available on this runner.
+      # This also compiles the README quickstart (example_test.go).
+      - name: test
+        run: go test -race -timeout 15m ./...
