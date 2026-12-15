@@ -47,6 +47,7 @@ type config struct {
 	strategies []string
 	deliverer  string
 	publishers int
+	allowTrunc bool
 }
 
 func main() { os.Exit(run()) }
@@ -65,6 +66,7 @@ func run() int {
 	flag.StringVar(&stratFlag, "strategies", "poll,workers4,workers16,listen4", "poll | workersN | listenN, comma separated")
 	flag.StringVar(&cfg.deliverer, "deliverer", "noop", "noop (sleeps -work) or nats (JetStream in a container)")
 	flag.IntVar(&cfg.publishers, "publishers", 8, "concurrent publisher goroutines")
+	flag.BoolVar(&cfg.allowTrunc, "allow-truncate", false, "allow -dsn to name a database whose name does not contain bench or test (every step TRUNCATEs relevo_outbox)")
 	flag.Parse()
 
 	var err error
@@ -82,6 +84,14 @@ func run() int {
 	}
 	if cfg.deliverer != "noop" && cfg.deliverer != "nats" {
 		fmt.Fprintln(os.Stderr, "-deliverer must be noop or nats")
+		return 2
+	}
+	if err := validate(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if err := checkDSN(cfg.dsn, cfg.allowTrunc); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
 
@@ -118,11 +128,18 @@ func run() int {
 			if purge != nil {
 				purge()
 			}
-			r := runStep(ctx, cfg, pool, inner, strat, rate)
+			r, err := runStep(ctx, cfg, pool, inner, strat, rate)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "step %s @ %d/s failed: %v\n", name, rate, err)
+				return 1 // deferred teardown (containers, pool) still runs
+			}
+			v := verdict(rate, r.published, r.delivered, cfg.duration, r.elapsed)
+			if r.pubErrors > 0 {
+				v = fmt.Sprintf("publisher-errors (%d)", r.pubErrors) // the numbers do not describe the offered load
+			}
 			fmt.Printf("| %s | %d | %.0f | %.0f | %d | %s | %s | %s |\n", name, rate,
 				float64(r.published)/cfg.duration.Seconds(), float64(r.delivered)/r.elapsed.Seconds(),
-				r.published-r.delivered, round(r.p50), round(r.p99),
-				verdict(rate, r.published, r.delivered, cfg.duration, r.elapsed))
+				r.published-r.delivered, round(r.p50), round(r.p99), v)
 			fmt.Fprintf(os.Stderr, "done %s @ %d/s\n", name, rate)
 		}
 	}
@@ -196,26 +213,28 @@ func (m *measuring) Deliver(ctx context.Context, d relevo.Delivery) error {
 
 type result struct {
 	published, delivered int           // delivered: everything delivered by the end of the drain
+	pubErrors            int           // publisher goroutines that stopped on a database error
 	elapsed              time.Duration // from the first publish to the last delivery (at least the window)
 	p50, p99             time.Duration
 }
 
-func runStep(ctx context.Context, cfg config, pool *pgxpool.Pool, inner relevo.Deliverer, strat relevo.Strategy, rate int) result {
+func runStep(parent context.Context, cfg config, pool *pgxpool.Pool, inner relevo.Deliverer, strat relevo.Strategy, rate int) (result, error) {
+	// A stalled database must not hang the benchmark: bound the whole step.
+	ctx, cancelStep := context.WithTimeout(parent, cfg.duration+cfg.drain+2*time.Minute)
+	defer cancelStep()
 	if _, err := pool.Exec(ctx, `TRUNCATE relevo_outbox`); err != nil {
-		fmt.Fprintln(os.Stderr, "truncate:", err)
-		os.Exit(1)
+		return result{}, fmt.Errorf("truncate: %w", err)
 	}
 	m := &measuring{inner: inner, work: cfg.work}
 	relay, err := relevo.NewRelay(pool, m,
 		relevo.WithStrategy(strat), relevo.WithBatchSize(cfg.batch), relevo.WithLease(2*time.Hour),
 		relevo.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "relay:", err)
-		os.Exit(1)
+		return result{}, fmt.Errorf("relay: %w", err)
 	}
 	relay.Start(ctx)
 
-	var published atomic.Int64
+	var published, pubErrors atomic.Int64
 	start := time.Now()
 	deadline := start.Add(cfg.duration)
 	var wg sync.WaitGroup
@@ -239,16 +258,19 @@ func runStep(ctx context.Context, cfg config, pool *pgxpool.Pool, inner relevo.D
 				}
 				tx, err := pool.Begin(ctx)
 				if err != nil {
+					pubErrors.Add(1)
 					return
 				}
 				for i := 0; i < n; i++ {
 					payload := []byte(fmt.Sprintf(`{"t":%d}`, time.Now().UnixNano()))
 					if _, err := relevo.Publish(ctx, tx, relevo.Event{Topic: "bench", Payload: payload}); err != nil {
 						_ = tx.Rollback(ctx)
+						pubErrors.Add(1)
 						return
 					}
 				}
 				if err := tx.Commit(ctx); err != nil {
+					pubErrors.Add(1)
 					return
 				}
 				sent += n
@@ -265,7 +287,10 @@ func runStep(ctx context.Context, cfg config, pool *pgxpool.Pool, inner relevo.D
 	}
 	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	_ = relay.Stop(sctx)
+	if err := relay.Stop(sctx); err != nil {
+		// Workers still running would contaminate the next step: stop the whole run.
+		return result{}, fmt.Errorf("stopping the relay: %w", err)
+	}
 
 	m.mu.Lock()
 	lat := append([]time.Duration(nil), m.lat...)
@@ -274,8 +299,8 @@ func runStep(ctx context.Context, cfg config, pool *pgxpool.Pool, inner relevo.D
 	if elapsed < cfg.duration {
 		elapsed = cfg.duration
 	}
-	return result{published: pub, delivered: int(m.n.Load()), elapsed: elapsed,
-		p50: percentile(lat, 50), p99: percentile(lat, 99)}
+	return result{published: pub, delivered: int(m.n.Load()), elapsed: elapsed, pubErrors: int(pubErrors.Load()),
+		p50: percentile(lat, 50), p99: percentile(lat, 99)}, nil
 }
 
 func openPostgres(ctx context.Context, dsn string) (*pgxpool.Pool, string, func(), error) {
