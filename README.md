@@ -58,6 +58,70 @@ _ = relay.Stop(stop)
 attempt is refunded) and `relevo.ErrPermanent` when retrying cannot help (straight to `DEAD`). The
 snippet above is compiled by `go test` (`example_test.go`).
 
+## Demo
+
+```bash
+go run ./cmd/relevo-demo     # needs Docker; about 20 seconds
+```
+
+It runs four failures against a real Postgres and prints what the library decides. Every line is read
+back from the database and a scenario whose guarantee does not hold ends the program with an error.
+This is its recorded output (event ids and the pid vary per run; two consecutive runs matched after
+normalising them):
+
+```text
+Relevo demo: four failures, a real Postgres, and what the library decides.
+
+setup     database    Postgres 16.16, outbox tables migrated
+setup     relay       lease 6s, delivery timeout 1s, retry backoff 1s (event ids vary per run)
+
+[1] the destination goes away: events wait, nothing is lost, no attempt is spent
+
+app       publish     3 orders, committed with their data
+link      cut         every delivery is refused (ErrUnavailable)
+relay     tried       697a6b35  PENDING  attempts=0
+relay     tried       6448c31b  PENDING  attempts=0
+relay     tried       0bc6e391  PENDING  attempts=0
+relay     result      0 delivered; an outage does not use up the retry budget
+link      restored    waiting for the 1s wait after "unavailable" to pass
+relay     retry       3 of 3 events SENT
+check     ok          each event reached the destination exactly once
+
+[2] delivered, but the database fails when recording it: redelivery, one effect
+
+db        fault       writes that mark an event SENT now fail
+receiver  delivery 1  first time: effect applied (email sent)
+relay     recorded?   no: PENDING attempts=1, held by its lease (6s left), not marked DEAD
+db        recovered   waiting 6s for the lease to expire (a real wait)
+receiver  delivery 2  ProcessOnce: already handled, effect skipped
+result    summary     2 deliveries, 1 effect, event SENT
+check     ok          at-least-once delivery, exactly-once effect
+
+[3] a worker process is killed (SIGKILL) while delivering: the lease returns the event
+
+app       publish     1 order
+worker    started     separate process, pid 2365161
+worker    delivering  claimed the event and is inside Deliver
+worker    killed      SIGKILL, no chance to record anything
+db        event       PENDING attempts=1, leased for 6s more: nobody else may take it yet
+relay B   right away  0 claimed: the lease still holds
+relay B   after lease delivered after 6s: SENT attempts=2
+check     ok          the event survived the death of its worker
+
+[4] four workers share one table: every event goes out once
+
+app       publish     200 orders in one transaction
+relay     4 workers   200 distinct events delivered, most deliveries of one event: 1
+check     ok          SKIP LOCKED: no event taken twice
+
+all four guarantees held
+```
+
+What is real and what is simulated: the **SIGKILL** of a separate worker process, the **lease
+waits** (6 seconds each), Postgres and the `FOR UPDATE SKIP LOCKED` claims are real. The destination
+in scenario 1 is an in-process stand-in that refuses deliveries, and the database fault in scenario 2
+is a trigger that makes the `SENT` update fail; neither is a real network or disk failure.
+
 ## Choosing a strategy
 
 | You need | Use |
@@ -96,6 +160,7 @@ logic, no ordering, no exactly-once. It does not decide where events go or what 
 | `consumer.go` | `ProcessOnce` and `PurgeProcessed` for receivers |
 | `natsdeliver/` | JetStream `Deliverer` |
 | `cmd/relevo-bench/` | load ramp that produced `docs/results.md` |
+| `cmd/relevo-demo/` | the failure demo recorded above |
 | `docs/` | `design.md` (how it works), `decisions.md`, `results.md` |
 
 ## Development
