@@ -2,6 +2,8 @@
 
 Feature: a reusable Go library that publishes and consumes events without losing or duplicating them, extracted from the outbox that the original project already runs. Delivery strategy is explicit and measured, not guessed. Phase 1 (this document): library, strategies, failure tests, measurements. Out of scope: RabbitMQ and Kafka adapters, automatic strategy switching.
 
+> Publication note: the commit hashes quoted in this document belong to the development history before it was published. The public history carries the same content with different hashes, because references to a private project were generalized in every commit (and the verbatim quotes of the user's messages show `[proyecto privado]` where that project was named).
+
 ## Specs
 
 - **S1** Extracted from the original project. The user's words: «hacer lo que ya hice en [proyecto privado] en una libreria para no tener que repetir el codigo». The design starts from what the original project already solved, rewritten in Go and generic: no WhatsApp, any destination behind an adapter.
