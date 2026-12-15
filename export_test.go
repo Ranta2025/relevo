@@ -8,3 +8,9 @@ func SetMigrateLockWait(d time.Duration) (restore func()) {
 	migrateLockWait = d
 	return func() { migrateLockWait = old }
 }
+
+// ListenDelay and Jittered expose the reconnect schedule of the LISTEN connection to tests.
+var (
+	ListenDelay = listenDelay
+	Jittered    = jittered
+)
