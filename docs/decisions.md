@@ -117,6 +117,14 @@ Each row is a test. "Expected" is what the library guarantees; the test name is 
 - `Stop` frees a worker that is waiting for a connection from a saturated pool, but a claim
   statement that already started is never abandoned (it runs under its own 30 s deadline), so a `Stop`
   can wait for it.
+- **Observability.** `Observer` has one method taking an `Observation` with a `Kind`, so adding a
+  kind later does not break implementers. It runs on the delivery path and its panics are recovered;
+  a slow observer slows deliveries, which is documented rather than hidden behind a queue that could
+  drop or reorder observations. `Stats` reads PENDING and DEAD rows only (both partially indexed; the
+  DEAD index is created by `Migrate` with a plain `CREATE INDEX`, which blocks writes while it scans the table once: on an outbox with a large SENT history, build it first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS relevo_outbox_dead ON relevo_outbox (created_at) WHERE status = 'DEAD'` and `Migrate` will skip it). The age of the
+  oldest pending event counts time since publication, retries included. A failed `Stats` read makes a
+  scrape fail instead of reporting zeros. OpenTelemetry is not included: the `Observer` is neutral, so
+  an adapter is small.
 - The `ListenNotify` listener reconnects with exponential backoff (0.5 s doubling to 30 s) and
   +/-20% jitter, starting over after any connection that reached `LISTEN`.
 - Under `ListenNotify` each notification wakes every worker, so a high publish rate multiplies claim

@@ -32,6 +32,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS relevo_outbox_dedup
   ON relevo_outbox (topic, dedup_key) WHERE dedup_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS relevo_outbox_due
   ON relevo_outbox (next_attempt_at) WHERE status = 'PENDING';
+CREATE INDEX IF NOT EXISTS relevo_outbox_dead
+  ON relevo_outbox (created_at) WHERE status = 'DEAD';
 
 CREATE TABLE IF NOT EXISTS relevo_processed (
   consumer     text        NOT NULL,

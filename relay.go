@@ -144,6 +144,7 @@ type Relay struct {
 	deliverer Deliverer
 	log       *slog.Logger
 	redact    func(string) string
+	observer  Observer
 
 	strategy        Strategy
 	retryBase       time.Duration
@@ -211,7 +212,8 @@ type claimed struct {
 	topic    string
 	payload  []byte
 	attempts int
-	claim    int // fencing token: monotonic, never refunded, bumped by every claim
+	claim    int           // fencing token: monotonic, never refunded, bumped by every claim
+	took     time.Duration // time spent in the Deliverer, for the observer
 }
 
 // RunOnce claims the due events (safe to call from several goroutines: claims never overlap) and delivers them one after another. It returns how many were
@@ -230,7 +232,14 @@ func (r *Relay) run(ctx context.Context) (sent, claimedN int, err error) {
 	}
 	rows, err := r.claim(ctx)
 	if err != nil {
+		// A cancellation (Stop) is not a failure; a caller deadline that expired while waiting is.
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			r.observe(Observation{Kind: KindClaimFailed})
+		}
 		return 0, 0, err
+	}
+	if len(rows) > 0 {
+		r.observe(Observation{Kind: KindClaimed, Count: len(rows)})
 	}
 	for _, c := range rows {
 		if r.process(ctx, c) {
@@ -292,12 +301,14 @@ func (r *Relay) process(ctx context.Context, c claimed) bool {
 	// Hard cap, checked before delivering: the attempts are spent and the result was never
 	// recorded. Delivering again would loop forever on a persistent write failure.
 	if c.attempts > r.maxAttempts {
-		r.markDead(c, maxAttemptsExceeded)
+		r.markDead(c, maxAttemptsExceeded, ReasonMaxAttemptsExceeded)
 		return false
 	}
 
 	// Outcome writes must survive a cancelled run context (shutdown), so they use their own.
+	start := time.Now()
 	err := r.deliver(ctx, c)
+	c.took = time.Since(start)
 	if err == nil {
 		return r.markSent(c)
 	}
@@ -306,7 +317,11 @@ func (r *Relay) process(ctx context.Context, c claimed) bool {
 	case errors.Is(err, ErrUnavailable):
 		r.markUnavailable(c)
 	case errors.Is(err, ErrPermanent), c.attempts >= r.maxAttempts:
-		r.markDead(c, r.redact(err.Error()))
+		reason := ReasonAttemptsExhausted
+		if errors.Is(err, ErrPermanent) {
+			reason = ReasonPermanent
+		}
+		r.markDead(c, r.redact(err.Error()), reason)
 	default:
 		r.markRetry(c, r.redact(err.Error()))
 	}
@@ -347,21 +362,24 @@ func (r *Relay) perEventBudget() time.Duration {
 
 // fenced runs an outcome write that only applies if the row is still the claimed one. A false
 // result means the row changed while the delivery was in the air: the outcome is discarded.
-func (r *Relay) fenced(c claimed, what, sql string, args ...any) bool {
+func (r *Relay) fenced(c claimed, kind Kind, reason, lost, sql string, args ...any) bool {
 	ctx, cancel := r.writeCtx()
 	defer cancel()
 	all := append([]any{c.id, c.claim}, args...)
 	tag, err := r.pool.Exec(ctx, sql, all...)
 	if err != nil {
 		r.log.Error("relevo: could not record outcome; the row stays leased and will be retried",
-			"event", c.id, "outcome", what, "err", r.redact(err.Error()))
+			"event", c.id, "outcome", lost, "err", r.redact(err.Error()))
+		r.observe(Observation{Kind: KindWriteFailed, Topic: c.topic, Reason: lost})
 		return false
 	}
 	if tag.RowsAffected() == 0 {
 		r.log.Warn("relevo: row changed while the delivery was in flight; outcome discarded",
-			"event", c.id, "outcome", what)
+			"event", c.id, "outcome", lost)
+		r.observe(Observation{Kind: KindDiscarded, Topic: c.topic, Reason: lost})
 		return false
 	}
+	r.observe(Observation{Kind: kind, Topic: c.topic, Attempt: c.attempts, Duration: c.took, Reason: reason})
 	return true
 }
 
@@ -377,8 +395,10 @@ func (r *Relay) markSent(c claimed) bool {
 		if err == nil {
 			if tag.RowsAffected() == 0 {
 				r.log.Warn("relevo: row changed while the delivery was in flight; confirmation discarded", "event", c.id)
+				r.observe(Observation{Kind: KindDiscarded, Topic: c.topic, Reason: ReasonSent})
 				return false
 			}
+			r.observe(Observation{Kind: KindSent, Topic: c.topic, Attempt: c.attempts, Duration: c.took})
 			return true
 		}
 		if i >= len(r.confirmDelays) {
@@ -386,20 +406,21 @@ func (r *Relay) markSent(c claimed) bool {
 			// redelivered (at-least-once); the receiver dedups by Delivery.ID.
 			r.log.Error("relevo: delivered but could not record SENT; left to its lease",
 				"event", c.id, "err", r.redact(err.Error()))
+			r.observe(Observation{Kind: KindWriteFailed, Topic: c.topic, Reason: ReasonSent})
 			return false
 		}
 		time.Sleep(r.confirmDelays[i])
 	}
 }
 
-func (r *Relay) markDead(c claimed, reason string) {
-	r.fenced(c, "dead",
+func (r *Relay) markDead(c claimed, lastError, why string) {
+	r.fenced(c, KindDead, why, ReasonDead,
 		`UPDATE relevo_outbox SET status = 'DEAD', last_error = $3, updated_at = now()
-		  WHERE id = $1 AND status = 'PENDING' AND claims = $2`, reason)
+		  WHERE id = $1 AND status = 'PENDING' AND claims = $2`, lastError)
 }
 
 func (r *Relay) markUnavailable(c claimed) {
-	r.fenced(c, "unavailable",
+	r.fenced(c, KindUnavailable, "", ReasonUnavailable,
 		`UPDATE relevo_outbox
 		    SET attempts = GREATEST(attempts - 1, 0),
 		        next_attempt_at = now() + make_interval(secs => $3),
@@ -408,7 +429,7 @@ func (r *Relay) markUnavailable(c claimed) {
 }
 
 func (r *Relay) markRetry(c claimed, reason string) {
-	r.fenced(c, "retry",
+	r.fenced(c, KindRetry, "", ReasonRetry,
 		`UPDATE relevo_outbox
 		    SET next_attempt_at = now() + make_interval(secs => $3),
 		        last_error = $4, updated_at = now()
@@ -518,6 +539,9 @@ func (r *Relay) listenLoop(ctx context.Context, stop chan struct{}, wakes []chan
 		}
 		if connected {
 			attempt = 0
+			// Only a connection that had reached LISTEN can be "lost"; failing to connect at all
+			// shows up as claim failures and in the logs.
+			r.observe(Observation{Kind: KindListenerLost})
 		}
 		wait := reconnectWait(attempt, rand.Float64())
 		attempt++
