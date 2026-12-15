@@ -76,3 +76,49 @@ func TestStopDoesNotLoseAnEventAlreadyClaimed(t *testing.T) {
 		t.Fatalf("state = %+v, want SENT before Stop returned", s)
 	}
 }
+
+// Review P2b (R3-001): the earlier test only called Stop after the event was claimed. This one
+// holds the claim UPDATE blocked inside the database while Stop is requested, so it fails if the
+// statement is ever run under the context that Stop cancels.
+func TestStopDoesNotAbandonAClaimStatementThatIsRunning(t *testing.T) {
+	freshTable(t)
+	id := publishOne(t)
+	ctx := context.Background()
+
+	lockTx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockTx.Rollback(ctx) }()
+	if _, err := lockTx.Exec(ctx, `LOCK TABLE relevo_outbox IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+
+	r := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error { return nil }),
+		relevo.WithStrategy(relevo.Poll(10*time.Millisecond)))
+	r.Start(context.Background())
+	waitFor(t, "the claim UPDATE to block on the table lock", func() bool {
+		var n int
+		_ = testPool.QueryRow(ctx,
+			`SELECT count(*) FROM pg_stat_activity
+			  WHERE wait_event_type = 'Lock' AND query ILIKE 'UPDATE relevo_outbox%' AND pid <> pg_backend_pid()`).Scan(&n)
+		return n > 0
+	})
+
+	stopped := make(chan error, 1)
+	go func() {
+		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		stopped <- r.Stop(sctx)
+	}()
+	time.Sleep(300 * time.Millisecond)         // Stop has cancelled the run context by now
+	if err := lockTx.Commit(ctx); err != nil { // the blocked UPDATE can finish
+		t.Fatal(err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if s := state(t, id); s.Status != "SENT" {
+		t.Fatalf("state = %+v: the claim that was already running was abandoned", s)
+	}
+}
