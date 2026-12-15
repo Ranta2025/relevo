@@ -121,9 +121,15 @@ Each row is a test. "Expected" is what the library guarantees; the test name is 
   +/-20% jitter, starting over after any connection that reached `LISTEN`.
 - Under `ListenNotify` each notification wakes every worker, so a high publish rate multiplies claim
   queries by the number of workers (coalesced per worker). It is the price of low latency.
-- The `relevo-bench` orchestrator was verified by running it, not by unit tests, and has not been
-  through the native review the library code had.
-- The listener backoff and the stop-aware claim (PR #2) were not natively reviewed: the review timed
-  out twice with no verdict. They are covered by tests (including a one-connection pool for `Stop`)
-  and CI. See `odd/tasks/relevo-core.md`, Log L23.
+- `relevo-bench` and the two PR #2 changes (listener backoff, stop-aware claim) went through the
+  native review afterwards; see `odd/tasks/relevo-core.md`, Log L24. The bench orchestrator still has
+  no unit tests beyond its pure helpers (percentiles, verdict, flag and DSN checks): it is verified
+  by running it.
+- The listener reconnect schedule resets after any connection that reached `LISTEN`. A server that
+  accepts `LISTEN` and then drops the connection at once (a reaping proxy, for example) keeps the
+  listener in a 0.5 s reconnect loop; the backoff never engages. The polling fallback keeps delivering.
+- Some tests are timing-based: the saturated-pool `Stop` test waits a fixed 300 ms before calling
+  `Stop`, and the listener-backoff test does not drive consecutive connection failures before
+  `LISTEN`, so the growth of the wait in the live loop is covered by the pure schedule tests and not
+  end to end.
 - No code path requeues a `DEAD` event; it is the SQL above, on purpose.
