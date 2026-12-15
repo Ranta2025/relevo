@@ -123,4 +123,7 @@ Each row is a test. "Expected" is what the library guarantees; the test name is 
   queries by the number of workers (coalesced per worker). It is the price of low latency.
 - The `relevo-bench` orchestrator was verified by running it, not by unit tests, and has not been
   through the native review the library code had.
+- The listener backoff and the stop-aware claim (PR #2) were not natively reviewed: the review timed
+  out twice with no verdict. They are covered by tests (including a one-connection pool for `Stop`)
+  and CI. See `odd/tasks/relevo-core.md`, Log L23.
 - No code path requeues a `DEAD` event; it is the SQL above, on purpose.
