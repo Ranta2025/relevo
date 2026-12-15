@@ -16,7 +16,7 @@ const (
 	KindDiscarded    Kind = "discarded"     // the row changed during the delivery; Reason names the lost outcome
 	KindWriteFailed  Kind = "write_failed"  // the outcome could not be recorded and stays under its lease; Reason names it
 	KindClaimFailed  Kind = "claim_failed"  // the claim query failed (database unreachable, for example)
-	KindListenerLost Kind = "listener_lost" // the LISTEN connection dropped; it will reconnect
+	KindListenerLost Kind = "listener_lost" // an established LISTEN connection dropped; it will reconnect (never reported for a failed first connect)
 )
 
 // Reasons. For KindDead they say why the event gave up; for KindDiscarded and KindWriteFailed they

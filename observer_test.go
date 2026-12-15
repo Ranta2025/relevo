@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/Ranta2025/relevo"
 )
 
@@ -238,4 +240,140 @@ func TestObserverSeesAFailedClaim(t *testing.T) {
 		t.Fatal("RunOnce should fail while the table is missing")
 	}
 	sameKinds(t, rec.kinds(), relevo.KindClaimFailed)
+}
+
+// Review R3-001: a claim that fails because the CALLER's deadline expired is a real failure and
+// must be visible; only a cancellation (Stop) is silent.
+func TestObserverSeesAClaimThatFailedBecauseOfTheCallersDeadline(t *testing.T) {
+	freshTable(t)
+	ctx := context.Background()
+	rec := &recorder{}
+	r := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error { return nil }), relevo.WithObserver(rec))
+	dctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	// The claim statement runs detached from the caller's context (it has its own 30 s deadline), so
+	// to make the caller's deadline the failure we cancel the wait for a connection instead:
+	// exhaust the pool so Acquire blocks until dctx expires.
+	var held []interface{ Release() }
+	for i := 0; i < int(testPool.Config().MaxConns); i++ {
+		c, err := testPool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	defer func() {
+		for _, c := range held {
+			c.Release()
+		}
+	}()
+	if _, err := r.RunOnce(dctx); err == nil {
+		t.Fatal("RunOnce should fail when the caller's deadline expires while waiting for a connection")
+	}
+	sameKinds(t, rec.kinds(), relevo.KindClaimFailed)
+}
+
+func TestObserverStaysSilentWhenTheClaimIsCancelled(t *testing.T) {
+	freshTable(t)
+	ctx := context.Background()
+	rec := &recorder{}
+	r := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error { return nil }), relevo.WithObserver(rec))
+	var held []interface{ Release() }
+	for i := 0; i < int(testPool.Config().MaxConns); i++ {
+		c, err := testPool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	defer func() {
+		for _, c := range held {
+			c.Release()
+		}
+	}()
+	cctx, cancel := context.WithCancel(ctx)
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	if _, err := r.RunOnce(cctx); err == nil {
+		t.Fatal("RunOnce should fail when cancelled while waiting for a connection")
+	}
+	if len(rec.kinds()) != 0 {
+		t.Fatalf("a cancelled claim (Stop) is not a failure: observed %v", rec.kinds())
+	}
+}
+
+// Review R3-002: a listener that never managed to connect is not a lost connection.
+func TestObserverDoesNotReportListenerLostWhenItNeverConnected(t *testing.T) {
+	ctx := context.Background()
+	cfg := testPool.Config().Copy()
+	deadPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPool.Close() // Acquire on a closed pool fails at once: the listener cannot connect
+	rec := &recorder{}
+	r, err := relevo.NewRelay(deadPool, deliverFunc(func(context.Context, relevo.Delivery) error { return nil }),
+		relevo.WithStrategy(relevo.ListenNotify(1, time.Hour)), relevo.WithObserver(rec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Start(ctx)
+	time.Sleep(1200 * time.Millisecond) // at least two failed connection attempts (0.5 s backoff)
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_ = r.Stop(sctx)
+	for _, k := range rec.kinds() {
+		if k == relevo.KindListenerLost {
+			t.Fatalf("listener_lost reported although no LISTEN connection was ever held: %v", rec.kinds())
+		}
+	}
+}
+
+// Review R3-003: the discarded and write-failed paths of the shared helper, for every outcome.
+func TestObserverSeesADiscardedOutcomeForEveryKindOfResult(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result error
+		opts   []relevo.Option
+		reason string
+	}{
+		{"retry", errBoom, nil, relevo.ReasonRetry},
+		{"dead", relevo.ErrPermanent, nil, relevo.ReasonDead},
+		{"unavailable", relevo.ErrUnavailable, nil, relevo.ReasonUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			freshTable(t)
+			id := publishOne(t)
+			rec := &recorder{}
+			r := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error {
+				requeue(t, id)
+				return tc.result
+			}), append(tc.opts, relevo.WithObserver(rec))...)
+			runOnce(t, r)
+			sameKinds(t, rec.kinds(), relevo.KindClaimed, relevo.KindDiscarded)
+			if o := rec.one(t, relevo.KindDiscarded); o.Reason != tc.reason {
+				t.Fatalf("discarded = %+v, want reason %q", o, tc.reason)
+			}
+		})
+	}
+}
+
+func TestObserverSeesADeadOutcomeThatCouldNotBeWritten(t *testing.T) {
+	freshTable(t)
+	publishOne(t)
+	ctx := context.Background()
+	if _, err := testPool.Exec(ctx, `
+		CREATE OR REPLACE FUNCTION relevo_test_block_dead() RETURNS trigger AS $$
+		BEGIN RAISE EXCEPTION 'simulated write failure'; END $$ LANGUAGE plpgsql;
+		CREATE TRIGGER relevo_test_block_d BEFORE UPDATE ON relevo_outbox
+		  FOR EACH ROW WHEN (NEW.status = 'DEAD') EXECUTE FUNCTION relevo_test_block_dead();`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = testPool.Exec(ctx, `DROP TRIGGER IF EXISTS relevo_test_block_d ON relevo_outbox`) })
+	rec := &recorder{}
+	r := newRelay(t, deliverFunc(func(context.Context, relevo.Delivery) error { return relevo.ErrPermanent }), relevo.WithObserver(rec))
+	runOnce(t, r)
+	sameKinds(t, rec.kinds(), relevo.KindClaimed, relevo.KindWriteFailed)
+	if o := rec.one(t, relevo.KindWriteFailed); o.Reason != relevo.ReasonDead {
+		t.Fatalf("write failed = %+v, want reason %q", o, relevo.ReasonDead)
+	}
 }

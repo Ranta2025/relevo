@@ -232,7 +232,8 @@ func (r *Relay) run(ctx context.Context) (sent, claimedN int, err error) {
 	}
 	rows, err := r.claim(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
+		// A cancellation (Stop) is not a failure; a caller deadline that expired while waiting is.
+		if !errors.Is(ctx.Err(), context.Canceled) {
 			r.observe(Observation{Kind: KindClaimFailed})
 		}
 		return 0, 0, err
@@ -538,8 +539,10 @@ func (r *Relay) listenLoop(ctx context.Context, stop chan struct{}, wakes []chan
 		}
 		if connected {
 			attempt = 0
+			// Only a connection that had reached LISTEN can be "lost"; failing to connect at all
+			// shows up as claim failures and in the logs.
+			r.observe(Observation{Kind: KindListenerLost})
 		}
-		r.observe(Observation{Kind: KindListenerLost})
 		wait := reconnectWait(attempt, rand.Float64())
 		attempt++
 		r.log.Warn("relevo: listener lost; polling continues and it will reconnect",
