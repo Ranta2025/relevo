@@ -176,3 +176,7 @@ go test -race ./...
 
 Set `RELEVO_TEST_DSN` to use your own database; the tests `TRUNCATE` the outbox, so they refuse a
 database whose name does not contain `test` unless `RELEVO_TEST_ALLOW_TRUNCATE=1`.
+
+## License
+
+[MIT](LICENSE).

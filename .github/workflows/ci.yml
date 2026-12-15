@@ -13,9 +13,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -31,4 +31,4 @@ jobs:
       # The tests start Postgres and NATS with Testcontainers: Docker is available on this runner.
       # This also compiles the README quickstart (example_test.go).
       - name: test
-        run: go test -race -timeout 15m ./...
+        run: go test -race -count=1 -timeout 15m ./...

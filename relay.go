@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -42,8 +44,29 @@ const maxAttemptsExceeded = "max_attempts_exceeded"
 // concatenated into a LISTEN statement: keep it a compile-time constant, never caller input.
 const notifyChannel = "relevo_outbox"
 
-// listenRetry is the wait before the listener tries to reconnect.
-const listenRetry = 500 * time.Millisecond
+const (
+	listenRetryMin = 500 * time.Millisecond // first wait before reconnecting the listener
+	listenRetryMax = 30 * time.Second       // the wait stops growing here
+)
+
+// listenDelay is the wait before reconnect attempt n (0 is the first after a good connection):
+// the minimum doubled n times, capped.
+func listenDelay(n int) time.Duration {
+	d := listenRetryMin
+	for i := 0; i < n && d < listenRetryMax; i++ {
+		d *= 2
+	}
+	if d > listenRetryMax {
+		d = listenRetryMax
+	}
+	return d
+}
+
+// jittered scales d by a factor in [0.8, 1.2) chosen by r in [0, 1), so relays that lost their
+// listener at the same moment do not reconnect in lockstep.
+func jittered(d time.Duration, r float64) time.Duration {
+	return time.Duration(math.Round(float64(d) * (0.8 + 0.4*r)))
+}
 
 // Strategy decides how the relay finds work.
 type Strategy struct {
@@ -212,7 +235,19 @@ func (r *Relay) run(ctx context.Context) (sent, claimedN int, err error) {
 // same row. The returned claims value is the fencing token of this claim: attempts can be
 // refunded (ErrUnavailable), claims never goes back, so a late write of an older claim cannot match.
 func (r *Relay) claim(ctx context.Context) ([]claimed, error) {
-	res, err := r.pool.Query(ctx,
+	// ctx bounds only the wait for a connection (a worker blocked on a saturated pool must be
+	// freed by Stop). Once the connection is ours the statement runs detached from ctx, with its own
+	// deadline: abandoning an UPDATE the server may already have applied would leave events claimed
+	// by nobody until their lease expires.
+	conn, err := r.pool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("relevo: claim: %w", err)
+	}
+	defer conn.Release()
+	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimTimeout)
+	defer cancel()
+
+	res, err := conn.Query(qctx,
 		`UPDATE relevo_outbox AS m
 		    SET attempts = m.attempts + 1,
 		        claims = m.claims + 1,
@@ -280,6 +315,9 @@ func (r *Relay) deliver(ctx context.Context, c claimed) (err error) {
 	defer cancel()
 	return r.deliverer.Deliver(dctx, Delivery{ID: c.id, Topic: c.topic, Payload: c.payload, Attempt: c.attempts})
 }
+
+// claimTimeout bounds the claim statement once a connection has been obtained.
+const claimTimeout = 30 * time.Second
 
 // writeTimeout bounds each outcome write. The lease budget counts it (see NewRelay).
 const writeTimeout = 5 * time.Second
@@ -408,6 +446,17 @@ func (r *Relay) Start(ctx context.Context) {
 func (r *Relay) loop(ctx context.Context, stop chan struct{}, wake <-chan struct{}) {
 	t := time.NewTicker(r.strategy.interval)
 	defer t.Stop()
+	// runCtx ends when Stop is requested, so a worker waiting for a pooled connection is released.
+	// Deliveries already claimed are not affected: they run detached from it (see process).
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	go func() {
+		select {
+		case <-stop:
+			cancelRun()
+		case <-runCtx.Done():
+		}
+	}()
 	for {
 		// Stop wins over a ready ticker: a select picks among ready cases at random, so the
 		// request is checked on its own before every run.
@@ -418,8 +467,8 @@ func (r *Relay) loop(ctx context.Context, stop chan struct{}, wake <-chan struct
 			return
 		default:
 		}
-		_, claimedN, err := r.run(ctx)
-		if err != nil && ctx.Err() == nil {
+		_, claimedN, err := r.run(runCtx)
+		if err != nil && runCtx.Err() == nil {
 			r.log.Error("relevo: run failed", "err", r.redact(err.Error()))
 		}
 		if err == nil && claimedN >= r.batchSize {
@@ -437,8 +486,11 @@ func (r *Relay) loop(ctx context.Context, stop chan struct{}, wake <-chan struct
 }
 
 // listenLoop keeps one LISTEN connection alive and wakes every worker on each notification. While
-// it is down the workers keep polling at the fallback interval.
+// it is down the workers keep polling at the fallback interval. Reconnection waits grow
+// (listenDelay, with jitter) while the database stays unreachable and start over after any
+// connection that reached LISTEN.
 func (r *Relay) listenLoop(ctx context.Context, stop chan struct{}, wakes []chan struct{}) {
+	attempt := 0
 	for {
 		select {
 		case <-stop:
@@ -447,7 +499,7 @@ func (r *Relay) listenLoop(ctx context.Context, stop chan struct{}, wakes []chan
 			return
 		default:
 		}
-		err := r.listenOnce(ctx, stop, wakes)
+		connected, err := r.listenOnce(ctx, stop, wakes)
 		select {
 		case <-stop:
 			return
@@ -455,13 +507,19 @@ func (r *Relay) listenLoop(ctx context.Context, stop chan struct{}, wakes []chan
 			return
 		default:
 		}
-		r.log.Warn("relevo: listener lost; polling continues and it will reconnect", "err", r.redact(fmt.Sprint(err)))
+		if connected {
+			attempt = 0
+		}
+		wait := jittered(listenDelay(attempt), rand.Float64())
+		attempt++
+		r.log.Warn("relevo: listener lost; polling continues and it will reconnect",
+			"retry_in", wait.Round(time.Millisecond), "err", r.redact(fmt.Sprint(err)))
 		select {
 		case <-stop:
 			return
 		case <-ctx.Done():
 			return
-		case <-time.After(listenRetry):
+		case <-time.After(wait):
 		}
 	}
 }
@@ -475,10 +533,10 @@ func wakeAll(wakes []chan struct{}) {
 	}
 }
 
-func (r *Relay) listenOnce(ctx context.Context, stop chan struct{}, wakes []chan struct{}) error {
+func (r *Relay) listenOnce(ctx context.Context, stop chan struct{}, wakes []chan struct{}) (connected bool, err error) {
 	pc, err := r.pool.Acquire(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Hijack: the connection leaves the pool, so a LISTEN never leaks into it, and we close it.
 	conn := pc.Hijack()
@@ -499,14 +557,14 @@ func (r *Relay) listenOnce(ctx context.Context, stop chan struct{}, wakes []chan
 	}()
 
 	if _, err := conn.Exec(lctx, "LISTEN "+notifyChannel); err != nil {
-		return err
+		return false, err
 	}
 	// Anything published before the LISTEN took effect (or while we were disconnected) sent no
 	// notification we could hear: wake the workers once so they look.
 	wakeAll(wakes)
 	for {
 		if _, err := conn.WaitForNotification(lctx); err != nil {
-			return err
+			return true, err
 		}
 		wakeAll(wakes)
 	}
