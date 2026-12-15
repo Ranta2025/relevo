@@ -139,6 +139,29 @@ without raising capacity; a broker did not raise throughput. Capacity is roughly
 time + ~2 ms)`, so volume alone does not pick the strategy. Details, the limits of these numbers and
 how to measure your own: [`docs/results.md`](docs/results.md) and [`docs/decisions.md`](docs/decisions.md).
 
+## Observability
+
+Three pieces, all optional:
+
+```go
+// 1. A snapshot read from the database (correct with any number of relay processes).
+st, _ := relevo.Stats(ctx, pool) // Pending, Due, Dead, OldestPendingAge
+
+// 2. Hooks for every decision of the relay: claimed, sent, retry, dead, unavailable,
+//    discarded by the fencing token, outcome write failed, claim failed, listener lost.
+relay, _ := relevo.NewRelay(pool, d, relevo.WithObserver(myObserver))
+
+// 3. Prometheus, in its own package so the core does not import it.
+obs, _ := promobs.New(prometheus.DefaultRegisterer)
+_ = promobs.RegisterStats(prometheus.DefaultRegisterer, pool)
+relay, _ := relevo.NewRelay(pool, d, relevo.WithObserver(obs))
+```
+
+If you alert on one thing, alert on `relevo_outbox_oldest_pending_age_seconds`: it grows whether the
+relay is down, slow or stuck on a failing destination. `relevo_outbox_dead > 0` means an event needs a
+human. The observer runs on the delivery path, so it must be fast; a panic in it is caught and
+never stops a delivery. Labels are `topic`, `outcome` and `reason`, never the event id.
+
 ## Guarantees
 
 - **At-least-once, never silent loss.** A committed event is delivered or ends `DEAD` with its error.
@@ -160,7 +183,9 @@ logic, no ordering, no exactly-once. It does not decide where events go or what 
 | `publish.go`, `migrate.go`, `event.go` | the outbox table and `Publish` |
 | `relay.go` | claim, deliver, retry, `DEAD`, strategies, `Start`/`Stop` |
 | `consumer.go` | `ProcessOnce` and `PurgeProcessed` for receivers |
+| `observer.go`, `stats.go` | `Observer` hooks and the `Stats` snapshot |
 | `natsdeliver/` | JetStream `Deliverer` |
+| `promobs/` | Prometheus metrics for the observer and the outbox gauges |
 | `cmd/relevo-bench/` | load ramp that produced `docs/results.md` |
 | `cmd/relevo-demo/` | the failure demo recorded above |
 | `docs/` | `design.md` (how it works), `decisions.md`, `results.md` |
