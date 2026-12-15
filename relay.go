@@ -62,6 +62,15 @@ func listenDelay(n int) time.Duration {
 	return d
 }
 
+// reconnectWait is the wait before reconnect attempt n with jitter factor r in [0, 1). The cap is
+// applied after the jitter, so the documented maximum holds.
+func reconnectWait(n int, r float64) time.Duration {
+	if w := jittered(listenDelay(n), r); w < listenRetryMax {
+		return w
+	}
+	return listenRetryMax
+}
+
 // jittered scales d by a factor in [0.8, 1.2) chosen by r in [0, 1), so relays that lost their
 // listener at the same moment do not reconnect in lockstep.
 func jittered(d time.Duration, r float64) time.Duration {
@@ -510,7 +519,7 @@ func (r *Relay) listenLoop(ctx context.Context, stop chan struct{}, wakes []chan
 		if connected {
 			attempt = 0
 		}
-		wait := jittered(listenDelay(attempt), rand.Float64())
+		wait := reconnectWait(attempt, rand.Float64())
 		attempt++
 		r.log.Warn("relevo: listener lost; polling continues and it will reconnect",
 			"retry_in", wait.Round(time.Millisecond), "err", r.redact(fmt.Sprint(err)))

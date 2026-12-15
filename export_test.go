@@ -14,3 +14,6 @@ var (
 	ListenDelay = listenDelay
 	Jittered    = jittered
 )
+
+// ReconnectWait exposes the full wait (backoff, jitter, cap) used between listener reconnections.
+var ReconnectWait = reconnectWait
