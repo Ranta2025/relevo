@@ -186,3 +186,26 @@ func TestListDeadOnAnOutboxWithNoDeadEvents(t *testing.T) {
 		t.Fatalf("ListDead = %v, %v; want empty", got, err)
 	}
 }
+
+// Review R3-001: the variadic contract. Several DEAD ids in one call, a repeated id, and a mix
+// with a live event: only the distinct DEAD rows are requeued and counted.
+func TestRequeueHandlesABatchWithDuplicatesAndMixedStates(t *testing.T) {
+	freshTable(t)
+	a, b, c, alive := publishOne(t), publishOne(t), publishOne(t), publishOne(t)
+	for _, id := range []string{a, b, c} {
+		killEvent(t, id, "x")
+	}
+	n, err := relevo.Requeue(context.Background(), testPool, a, b, a, alive, c)
+	if err != nil || n != 3 {
+		t.Fatalf("Requeue = %d, %v; want 3 (a, b, c once each; the live event ignored)", n, err)
+	}
+	for _, id := range []string{a, b, c} {
+		if s := state(t, id); s.Status != "PENDING" || s.Attempts != 0 || s.LastError != nil {
+			t.Fatalf("%s: %+v", id, s)
+		}
+	}
+	var claims int
+	if err := testPool.QueryRow(context.Background(), `SELECT claims FROM relevo_outbox WHERE id = $1`, a).Scan(&claims); err != nil || claims != 4 {
+		t.Fatalf("a repeated id must be bumped once: claims = %d (err %v), want 4", claims, err)
+	}
+}

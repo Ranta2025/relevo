@@ -16,3 +16,4 @@ Branch: feat/requeue. Approved by the user ("si sigue" after the observability c
 
 ## Log
 - L1 (user, verbatim): "si sigue" (answering "¿Seguimos con `Requeue`?").
+- L2 (evidence). Native review (`review-584ef608e7a27d3f`, risk + reliability, high tier): approved, one suggestion: the tests only requeued a single id, so the batch contract was unproved. Added a test with duplicates and a live event in the same call (passes: it pins behavior). Mutations performed before the review: without `pg_notify` the wake-up test fails, without `claims + 1` the fencing assertion fails. Found while writing the docs: `docs/design.md` described a `relevo_dead_letters` view that was never created; corrected to describe `ListDead`.
