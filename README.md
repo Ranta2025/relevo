@@ -2,25 +2,29 @@
 
 [![ci](https://github.com/Ranta2025/relevo/actions/workflows/ci.yml/badge.svg)](https://github.com/Ranta2025/relevo/actions/workflows/ci.yml)
 
-Reliable event delivery for Go services that already use Postgres: publish an event **in the same
-transaction as your data**, and Relevo delivers it later without losing it and without delivering it
-twice by accident.
+Reliable event delivery for Go services that already use PostgreSQL. Publish an event **in the same
+transaction as your data**, and Relevo delivers it later without losing it: at-least-once, with
+retries and backoff, a visible `DEAD` state for events that need a human, and no two workers taking
+the same event.
 
-It started as the outbox that a private Node.js project runs for WhatsApp
-messages, rewritten in Go and made generic: any destination sits behind a small `Deliverer`
-interface.
+The alternative is two writes to two systems: save an order, then call an API, and a crash in
+between loses the notification or announces a change that rolled back. Relevo turns the second write
+into an outbox row in your transaction; the relay claims committed rows, delivers them, records the
+outcome and gives up into `DEAD` when delivery cannot succeed.
 
-> Status: built and tested, not yet used in production. Six slices of the library went through a
-> native multi-lens code review that found and fixed five real defects; see
-> [`odd/tasks/relevo-core.md`](odd/tasks/relevo-core.md), Log L8 to L18.
+Status: built and tested, not yet used in production. Review history is in
+[`odd/tasks/relevo-core.md`](odd/tasks/relevo-core.md).
 
-## Why
+## Install
 
-Two writes to two systems cannot be atomic. Save an order, then call an API: if the process dies in
-between, the order exists and nobody was told. Call the API first, and a rollback announces an order
-that never happened. The outbox pattern turns the second write into a row in your own transaction;
-everything after that is the relay's job: claim, deliver, retry with backoff, give up into a visible
-`DEAD` state, and never let two workers take the same event.
+```bash
+go get github.com/Ranta2025/relevo
+```
+
+The optional packages are `github.com/Ranta2025/relevo/natsdeliver` (NATS JetStream `Deliverer`) and
+`github.com/Ranta2025/relevo/promobs` (Prometheus metrics). You need a Go module and a PostgreSQL
+database; `Migrate` creates the tables it uses (`jsonb`, `gen_random_uuid()`, `pg_notify` and
+`FOR UPDATE SKIP LOCKED`). The tests and demo use PostgreSQL 16 (and NATS 2.10 for the NATS tests).
 
 ## Quickstart
 
@@ -45,8 +49,8 @@ _ = tx.Commit(ctx)
 
 // 3. Run a relay that delivers committed events.
 relay, _ := relevo.NewRelay(pool, emailSender{},
-	relevo.WithStrategy(relevo.ListenNotify(4, 5*time.Second)),
-	relevo.WithRetry(30*time.Second, 30*time.Minute, 8),
+	relevo.WithStrategy(relevo.ListenNotify(4, 5*time.Second)), // or Poll(5*time.Second), PollWorkers(4, time.Second)
+	relevo.WithRetry(30*time.Second, 30*time.Minute, 8),        // backoff base, cap, attempts before DEAD
 )
 relay.Start(ctx)
 
@@ -56,135 +60,41 @@ defer cancel()
 _ = relay.Stop(stop)
 ```
 
-`emailSender` implements `Deliverer`; wrap `relevo.ErrUnavailable` when the destination is down (the
-attempt is refunded) and `relevo.ErrPermanent` when retrying cannot help (straight to `DEAD`). The
-snippet above is compiled by `go test` (`example_test.go`).
+`emailSender` implements `Deliverer` (`Deliver(ctx, relevo.Delivery) error`). Wrap
+`relevo.ErrUnavailable` when the destination is down (the attempt is refunded, so an outage does not
+burn the retry budget) and `relevo.ErrPermanent` when retrying cannot help (straight to `DEAD`). Any
+other error is retried with backoff. The snippet is compiled by `go test` as `Example` in
+[`example_test.go`](example_test.go). The full tutorial is
+[`docs/getting-started.md`](docs/getting-started.md).
 
-## Demo
+## Documentation map
 
-```bash
-go run ./cmd/relevo-demo     # needs Docker; about 20 seconds
-```
-
-It runs four failures against a real Postgres and prints what the library decides. Every line is read
-back from the database and a scenario whose guarantee does not hold ends the program with an error.
-This is its recorded output (event ids and the pid vary per run; two consecutive runs matched after
-normalising them):
-
-```text
-Relevo demo: four failures, a real Postgres, and what the library decides.
-
-setup     database    Postgres 16.16, outbox tables migrated
-setup     relay       lease 6s, delivery timeout 1s, retry backoff 1s (event ids vary per run)
-
-[1] the destination goes away: events wait, nothing is lost, no attempt is spent
-
-app       publish     3 orders, committed with their data
-link      cut         every delivery is refused (ErrUnavailable)
-relay     tried       697a6b35  PENDING  attempts=0
-relay     tried       6448c31b  PENDING  attempts=0
-relay     tried       0bc6e391  PENDING  attempts=0
-relay     result      0 delivered; an outage does not use up the retry budget
-link      restored    waiting for the 1s wait after "unavailable" to pass
-relay     retry       3 of 3 events SENT
-check     ok          each event reached the destination exactly once
-
-[2] delivered, but the database fails when recording it: redelivery, one effect
-
-db        fault       writes that mark an event SENT now fail
-receiver  delivery 1  first time: effect applied (email sent)
-relay     recorded?   no: PENDING attempts=1, held by its lease (6s left), not marked DEAD
-db        recovered   waiting 6s for the lease to expire (a real wait)
-receiver  delivery 2  ProcessOnce: already handled, effect skipped
-result    summary     2 deliveries, 1 effect, event SENT
-check     ok          at-least-once delivery, exactly-once effect
-
-[3] a worker process is killed (SIGKILL) while delivering: the lease returns the event
-
-app       publish     1 order
-worker    started     separate process, pid 2365161
-worker    delivering  claimed the event and is inside Deliver
-worker    killed      SIGKILL, no chance to record anything
-db        event       PENDING attempts=1, leased for 6s more: nobody else may take it yet
-relay B   right away  0 claimed: the lease still holds
-relay B   after lease delivered after 6s: SENT attempts=2
-check     ok          the event survived the death of its worker
-
-[4] four workers share one table: every event goes out once
-
-app       publish     200 orders in one transaction
-relay     4 workers   200 distinct events delivered, most deliveries of one event: 1
-check     ok          SKIP LOCKED: no event taken twice
-
-all four guarantees held
-```
-
-What is real and what is simulated: the **SIGKILL** of a separate worker process, the **lease
-waits** (6 seconds each), Postgres and the `FOR UPDATE SKIP LOCKED` claims are real. The destination
-in scenario 1 is an in-process stand-in that refuses deliveries, and the database fault in scenario 2
-is a trigger that makes the `SENT` update fail; neither is a real network or disk failure.
-
-## Choosing a strategy
-
-| You need | Use |
+| Document | What it covers |
 | --- | --- |
-| A few events, seconds of latency are fine | `Poll(interval)` |
-| More throughput than one worker | `PollWorkers(n, interval)` |
-| Delivery faster than the poll interval | `ListenNotify(n, fallback)` |
-| Fan-out to several services, replay, burst buffering | a broker `Deliverer`, e.g. `natsdeliver` (JetStream) |
+| [`docs/getting-started.md`](docs/getting-started.md) | Tutorial from zero: `Migrate`, `Publish` inside the transaction, a `Deliverer`, `Relay` start/stop, receiver deduplication with `ProcessOnce`, and NATS JetStream with `natsdeliver`. |
+| [`docs/api.md`](docs/api.md) | Reference of every exported identifier of `relevo`, `natsdeliver` and `promobs`: signatures, defaults, errors, concurrency and when to use it. |
+| [`docs/operations.md`](docs/operations.md) | Running in production: every option and default, the lease rule, pool sizing, several processes, graceful shutdown, `Stats`/`Observer`/Prometheus metrics and alerts, the dead-event runbook, migrations, security and troubleshooting. |
+| [`docs/design.md`](docs/design.md) | Why the design is this way: problem, data model, claim protocol, state machine and the rules the audits taught. |
+| [`docs/decisions.md`](docs/decisions.md) | How to choose a strategy, what each piece prevents, the failure catalogue with the test that pins each row, guarantees and known limits. |
+| [`docs/results.md`](docs/results.md) | Measured benchmark results from one laptop with simulated delivery, and what those numbers do not show. |
 
-On a laptop with a simulated 2 ms delivery: one worker saturates near 300 events/s, four near 1,100,
-sixteen near 3,300; `ListenNotify` brings p50 latency from about 0.5 s (1 s poll) to 10 to 15 ms
-without raising capacity; a broker did not raise throughput. Capacity is roughly `workers / (delivery
-time + ~2 ms)`, so volume alone does not pick the strategy. Details, the limits of these numbers and
-how to measure your own: [`docs/results.md`](docs/results.md) and [`docs/decisions.md`](docs/decisions.md).
+## Guarantees and non-goals
 
-## Observability
-
-Three pieces, all optional:
-
-```go
-// 1. A snapshot read from the database (correct with any number of relay processes).
-st, _ := relevo.Stats(ctx, pool) // Pending, Due, Dead, OldestPendingAge
-
-// 2. Hooks for every decision of the relay: claimed, sent, retry, dead, unavailable,
-//    discarded by the fencing token, outcome write failed, claim failed, listener lost.
-relay, _ := relevo.NewRelay(pool, d, relevo.WithObserver(myObserver))
-
-// 3. Prometheus, in its own package so the core does not import it.
-obs, _ := promobs.New(prometheus.DefaultRegisterer)
-_ = promobs.RegisterStats(prometheus.DefaultRegisterer, pool)
-relay, _ := relevo.NewRelay(pool, d, relevo.WithObserver(obs))
-```
-
-If you alert on one thing, alert on `relevo_outbox_oldest_pending_age_seconds`: it grows whether the
-relay is down, slow or stuck on a failing destination. `relevo_outbox_dead > 0` means an event needs a
-human. The observer runs on the delivery path, so it must be fast; a panic in it is caught and
-never stops a delivery. Labels are `topic`, `outcome` and `reason`, never the event id.
-
-## Dead events
-
-An event that gives up ends `DEAD` with its last error. Look at them, then put back the ones that are
-safe to resend (a `DEAD` event can mean "delivered but never recorded": check the receiver first):
-
-```go
-dead, _ := relevo.ListDead(ctx, pool, 50)     // oldest first; ID, Topic, Payload, LastError, Attempts
-n, _ := relevo.Requeue(ctx, pool, dead[0].ID) // PENDING again, due now; returns how many it requeued
-```
-
-## Guarantees
-
-- **At-least-once, never silent loss.** A committed event is delivered or ends `DEAD` with its error.
-- **Not exactly-once.** The receiver dedups: `relevo.ProcessOnce` in its own transaction, or the
-  `Nats-Msg-Id` header on JetStream.
-- **No ordering** between events.
-- Every guarantee is a test: [`docs/decisions.md`](docs/decisions.md) lists each failure and the test
-  that pins it (broker down, worker dies mid-delivery, confirmation lost, duplicate publish, ...).
-
-## Non-goals
-
-Not a broker, not a replacement for Kafka or RabbitMQ, no automatic strategy switching, no business
-logic, no ordering, no exactly-once. It does not decide where events go or what they mean.
+- **At-least-once, never silent loss.** An event committed with your transaction is delivered, or
+  ends `DEAD` with its error. Delivery is **not exactly-once**: make the receiver idempotent with
+  `ProcessOnce` in its own transaction, or use the `Nats-Msg-Id` duplicate window on JetStream.
+- **No ordering.** With several workers events are not delivered in publish order, and even with one
+  worker a retried event goes behind newer ones.
+- **`DEAD` needs a human.** A dead event may mean "never delivered" or "delivered but never
+  recorded"; inspect it with `ListDead` and check the receiver before `Requeue` (see
+  [`docs/operations.md`](docs/operations.md#dead-event-runbook)).
+- **Every guarantee is a test.** The failure catalogue in
+  [`docs/decisions.md`](docs/decisions.md#3-failure-catalogue) lists each failure mode and the test
+  that pins it.
+- **Not a broker and not a replacement for Kafka or RabbitMQ.** It does not do fan-out, replay or
+  burst buffering by itself (a broker `Deliverer` such as `natsdeliver` can); it does not switch
+  strategy automatically at runtime, does not contain business logic, and does not claim ordering or
+  exactly-once delivery.
 
 ## Layout
 
@@ -198,20 +108,26 @@ logic, no ordering, no exactly-once. It does not decide where events go or what 
 | `natsdeliver/` | JetStream `Deliverer` |
 | `promobs/` | Prometheus metrics for the observer and the outbox gauges |
 | `cmd/relevo-bench/` | load ramp that produced `docs/results.md` |
-| `cmd/relevo-demo/` | the failure demo recorded above |
-| `docs/` | `design.md` (how it works), `decisions.md`, `results.md` |
+| `cmd/relevo-demo/` | failure demo against a real Postgres |
+| `example_test.go` | compiled examples mirrored in the documentation |
+| `docs/` | getting started, API reference, operations, design, decisions, measured results |
 
 ## Development
 
-The tests start Postgres 16 (and NATS) in Docker with Testcontainers, so they need Docker and nothing
-else:
+The tests start PostgreSQL 16 (and NATS) in Docker with Testcontainers, so they need Docker and
+nothing else:
 
 ```bash
 go test -race ./...
 ```
 
 Set `RELEVO_TEST_DSN` to use your own database; the tests `TRUNCATE` the outbox, so they refuse a
-database whose name does not contain `test` unless `RELEVO_TEST_ALLOW_TRUNCATE=1`.
+database whose name does not contain `test` unless `RELEVO_TEST_ALLOW_TRUNCATE=1`. The demo runs four
+failure scenarios against a real Postgres and checks each one against the database:
+
+```bash
+go run ./cmd/relevo-demo     # needs Docker; about 20 seconds
+```
 
 ## License
 

@@ -111,7 +111,7 @@ Each rule is a bug the original project had and fixed; Relevo starts with them a
 5. **Bounded in-flight work vs the lease** (audit 4, S3). The original project claimed 25 rows into a single slow sender and the lease expired on rows still waiting, so they were claimed again and sent twice. Each worker claims a batch and works through it one event at a time, and `NewRelay` refuses a configuration where `batch x per-event budget` exceeds the lease. The per-event budget is the delivery timeout plus every try of the outcome write (5 s each) and the waits between tries, so a claimed row never waits longer than its lease.
 6. **Graceful shutdown** (audit 4, S4). `Stop(ctx)` stops claiming, waits for in-flight deliveries up to a deadline, and only then lets the host close the pool.
 7. **Backoff** `min(max, base * 2^(attempts-1))`, the original project defaults base 30 s, cap 30 min, 8 attempts, so roughly an hour of provider outage does not kill events.
-8. **Secrets never reach logs or `last_error`.** The original project redacts phone numbers; Relevo takes a `Redactor` hook applied once, and all copies (row, log) use the redacted text.
+8. **Secrets never reach logs or `last_error`.** The original project redacts phone numbers; Relevo takes a redactor hook (`WithRedactor`) applied once, and all copies (row, log) use the redacted text.
 
 ## 7. Failure matrix (each row becomes a test, S4)
 
@@ -129,24 +129,14 @@ Each rule is a bug the original project had and fixed; Relevo starts with them a
 | Same `dedup_key` published twice | One row |
 | Rejected input (bad topic, nil payload) | Error, table unchanged |
 
-## 8. Public API (sketch, refined in T2/T3)
+## 8. Public API
 
-```go
-// Publish inside the caller's transaction.
-func Publish(ctx context.Context, tx pgx.Tx, e Event) error
-
-type Deliverer interface {
-    Deliver(ctx context.Context, e Event) error // wrap ErrUnavailable / ErrPermanent
-}
-
-relay := relevo.NewRelay(pool, deliverer,
-    relevo.WithStrategy(relevo.Poll(5*time.Second)),       // or PollWorkers(4), ListenNotify()
-    relevo.WithRetry(30*time.Second, 30*time.Minute, 8))
-relay.Start(ctx)
-defer relay.Stop(shutdownCtx)
-```
-
-`Event.ID` doubles as the idempotency key handed to the receiver (for NATS, the `Nats-Msg-Id` header, which JetStream uses to drop duplicates inside its window).
+The exported API is the reference in [`api.md`](api.md), with a tutorial in
+[`getting-started.md`](getting-started.md). The entry points are `Migrate`, `Publish` (takes a
+`pgx.Tx` and returns the event id), a `Deliverer` interface (`Deliver(ctx, Delivery) error` with
+`ErrUnavailable` / `ErrPermanent`), `NewRelay` with `Option` values (`WithStrategy`, `WithRetry`,
+`WithBatchSize`, ...), `Start`/`Stop`, `ProcessOnce`/`PurgeProcessed`, `ListDead`/`Requeue`,
+`Stats`/`Observer`, and the optional `natsdeliver` and `promobs` packages.
 
 ## 9. Open questions
 
