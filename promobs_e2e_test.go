@@ -24,7 +24,8 @@ func TestPrometheusEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	okID, deadID := publishOne(t), publishOne(t)
+	publishOne(t) // sent by the relay below; its id is not needed here
+	deadID := publishOne(t)
 	r := newRelay(t, deliverFunc(func(_ context.Context, d relevo.Delivery) error {
 		if d.ID == deadID {
 			return relevo.ErrPermanent
@@ -32,7 +33,6 @@ func TestPrometheusEndToEnd(t *testing.T) {
 		return nil
 	}), relevo.WithObserver(obs))
 	runOnce(t, r)
-	_ = okID
 
 	want := `
 # HELP relevo_outbox_dead Events that gave up and need a human.

@@ -41,8 +41,10 @@ func New(reg prometheus.Registerer) (*Observer, error) {
 			Name: "relevo_deliveries_total",
 			Help: "Delivery attempts by topic and outcome (sent, retry, dead, unavailable)."}, []string{"topic", "outcome"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "relevo_delivery_duration_seconds",
-			Help:    "Time spent in the Deliverer, by topic and outcome.",
+			Name: "relevo_delivery_duration_seconds",
+			Help: "Time spent in the Deliverer, by topic and outcome.",
+			// 5 ms, then x2.5 per bucket, 10 finite buckets up to ~19 s: finer at the low end
+			// where a healthy fast destination lives, and past the default 30 s delivery timeout.
 			Buckets: prometheus.ExponentialBuckets(0.005, 2.5, 10)}, []string{"topic", "outcome"}),
 		dead: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "relevo_dead_events_total", Help: "Events that gave up, by topic and reason."}, []string{"topic", "reason"}),
@@ -57,11 +59,19 @@ func New(reg prometheus.Registerer) (*Observer, error) {
 		listenerLost: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "relevo_listener_disconnects_total", Help: "Times the LISTEN connection dropped."}),
 	}
+	// Registering stops at the first conflict and removes what it had registered, so a failed New
+	// leaves no metric behind. (Prometheus keeps a metric name's help and labels fixed for the
+	// process even after Unregister, so a name clash has to be resolved at the clashing metric.)
+	var registered []prometheus.Collector
 	for _, c := range []prometheus.Collector{o.claimed, o.deliveries, o.duration, o.dead, o.discarded,
 		o.writeFailures, o.claimFailures, o.listenerLost} {
 		if err := reg.Register(c); err != nil {
+			for _, done := range registered {
+				reg.Unregister(done)
+			}
 			return nil, err
 		}
+		registered = append(registered, c)
 	}
 	return o, nil
 }

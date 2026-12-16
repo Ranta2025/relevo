@@ -163,3 +163,30 @@ func TestStatsCollectorFailureIsAScrapeErrorNotAFakeZero(t *testing.T) {
 		t.Fatalf("Gather err = %v, want it to surface the stats error instead of reporting zeros", err)
 	}
 }
+
+// Review R1/R2-001/R3-001: a failed New must not leave the collectors it already registered.
+// (The Prometheus registry keeps the name's help and labels fixed for the life of the process even
+// after Unregister, so a clash with another metric of the same name is fixed at the clash, not by
+// retrying New; that is client_golang's documented behaviour.)
+func TestNewLeavesNothingRegisteredWhenItFails(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	clash := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "relevo_outcome_write_failures_total",
+		Help: "Outcomes that could not be recorded and stay under their lease, by outcome."})
+	// Same name and help but no label, so registering New's {outcome} collector conflicts.
+	if err := reg.Register(clash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := promobs.New(reg); err == nil {
+		t.Fatal("New must fail when one of its metrics conflicts with an existing one")
+	}
+	reg.Unregister(clash)
+
+	// The collectors New registered before the clash must be gone: the same descriptors register.
+	claimed := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "relevo_events_claimed_total", Help: "Events taken from the outbox."})
+	if err := reg.Register(claimed); err != nil {
+		t.Fatalf("New left relevo_events_claimed_total registered after failing: %v", err)
+	}
+	reg.Unregister(claimed)
+}
